@@ -1,7 +1,16 @@
 const { app, BrowserWindow, ipcMain, dialog } = require('electron')
 
 let WebTorrent = null
+let TrackerClient = null
 let torrentClient = null
+
+const ADDITIONAL_TRACKERS = [
+  "udp://tracker.opentrackr.org:1337/announce",
+  "udp://open.stealth.si:80/announce",
+  "udp://tracker.openbittorrent.com:6969/announce",
+  "udp://exodus.desync.com:6969/announce",
+  "udp://tracker.torrent.eu.org:451/announce",
+]
 
 async function loadWebTorrent() {
   if (!WebTorrent) {
@@ -12,7 +21,135 @@ async function loadWebTorrent() {
   return WebTorrent
 }
 
+async function loadTrackerClient() {
+  if (!TrackerClient) {
+    const trackerModule = await import('bittorrent-tracker')
+    TrackerClient = trackerModule.default
+  }
 
+  return TrackerClient
+}
+
+function decodeBase32InfoHash(value) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+  let bits = ""
+
+  for (const character of value.toUpperCase()) {
+    const index = alphabet.indexOf(character)
+
+    if (index === -1) {
+      throw new Error("Invalid base32 info hash")
+    }
+
+    bits += index.toString(2).padStart(5, "0")
+  }
+
+  const bytes = []
+
+  for (let index = 0; index + 8 <= bits.length; index += 8) {
+    bytes.push(parseInt(bits.slice(index, index + 8), 2))
+  }
+
+  return Buffer.from(bytes).toString("hex")
+}
+
+function getMagnetInfo(magnet) {
+  const params = new URLSearchParams(magnet.replace(/^magnet:\?/, ""))
+  const exactTopic = params.get("xt") || ""
+  const infoHashValue = exactTopic.replace(/^urn:btih:/i, "")
+  const trackers = params.getAll("tr")
+  const announce = Array.from(new Set([
+    ...trackers,
+    ...ADDITIONAL_TRACKERS,
+  ]))
+
+  if (/^[a-f0-9]{40}$/i.test(infoHashValue)) {
+    return {
+      infoHash: infoHashValue.toLowerCase(),
+      announce,
+    }
+  }
+
+  if (/^[a-z2-7]{32}$/i.test(infoHashValue)) {
+    return {
+      infoHash: decodeBase32InfoHash(infoHashValue),
+      announce,
+    }
+  }
+
+  throw new Error("Magnet is missing a supported info hash")
+}
+
+function scrapeTracker(infoHash, announce) {
+  return new Promise((resolve) => {
+    let settled = false
+
+    const timeout = setTimeout(() => {
+      if (!settled) {
+        settled = true
+        resolve(null)
+      }
+    }, 4000)
+
+    TrackerClient.scrape({ infoHash, announce }, (error, data) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+      clearTimeout(timeout)
+
+      if (error) {
+        resolve(null)
+        return
+      }
+
+      resolve({
+        announce,
+        seeders: data.complete ?? 0,
+        leechers: data.incomplete ?? 0,
+      })
+    })
+  })
+}
+
+async function getLiveReleaseStats(release) {
+  const magnet = release.magnet_uri || release.magnet
+  const key = release.id ?? release.tosho_id ?? magnet
+
+  if (typeof magnet !== "string" || !magnet.startsWith("magnet:?")) {
+    return {
+      key,
+      ok: false,
+      error: "Missing magnet",
+    }
+  }
+
+  try {
+    const { infoHash, announce } = getMagnetInfo(magnet)
+    const trackerResults = await Promise.all(
+      announce.map((tracker) => scrapeTracker(infoHash, tracker)),
+    )
+    const workingResults = trackerResults.filter(Boolean)
+    const bestResult = workingResults.sort(
+      (a, b) => (b.seeders ?? 0) - (a.seeders ?? 0),
+    )[0]
+
+    return {
+      key,
+      ok: true,
+      infoHash,
+      liveSeeders: bestResult?.seeders ?? 0,
+      liveLeechers: bestResult?.leechers ?? 0,
+    }
+  } catch (error) {
+    return {
+      key,
+      ok: false,
+      error: error.message,
+    }
+  }
+}
 
 function createWindow() {
   const window = new BrowserWindow({
@@ -29,14 +166,13 @@ function createWindow() {
   window.loadURL('http://localhost:5173')
 }
 
-
 ipcMain.handle('request-system-data', async (event, args) => {
     if (torrentClient) {
         return new Promise((resolve) => {
             torrentClient.add(args, { deselect: true }, (torrent) => {
                 resolve({
                     name: torrent.name,
-                    infoHash: torrent.infoHash, 
+                    infoHash: torrent.infoHash,
                     totalSize: torrent.length,
                     files: torrent.files.map(file => ({
                         name: file.name,
@@ -48,61 +184,76 @@ ipcMain.handle('request-system-data', async (event, args) => {
     } else {
         return "WebTorrent client is not ready"
     }
-});
+})
 
 ipcMain.handle("choose-download-folder", async () => {
   const result = await dialog.showOpenDialog({
     properties: ["openDirectory"]
-  });
+  })
+
   if (result.canceled) {
-    return {canceled: true, filePaths: []};
+    return {canceled: true, filePaths: []}
   } else {
-    return {canceled: false, filePaths: result.filePaths};
+    return {canceled: false, filePaths: result.filePaths}
   }
+})
+
+ipcMain.handle("get-release-live-stats", async (event, releases) => {
+  if (!Array.isArray(releases)) {
+    return []
+  }
+
+  await loadTrackerClient()
+
+  return Promise.all(releases.map((release) => getLiveReleaseStats(release)))
 })
 
 ipcMain.handle("start-download", async (event, magnet, folderPath) => {
   if (!torrentClient) {
-    return "WebTorrent client is not ready";
+    return "WebTorrent client is not ready"
   }
 
   if (typeof magnet !== "string" || !magnet.startsWith("magnet:?")) {
-    return "Invalid magnet URI";
+    return "Invalid magnet URI"
   }
 
   if (!folderPath) {
-    return "Missing download folder";
+    return "Missing download folder"
   }
 
-  torrentClient.add(magnet, { path: folderPath }, (torrent) => {
-    console.log(`Started downloading: ${torrent.name}`);
-    console.log(`Files will be saved to: ${folderPath}`);
-    console.log(`Total size: ${torrent.length} bytes`);
+  const existingTorrent = await torrentClient.get(magnet)
 
-    const progressInterval = setInterval(() => {
-      const progress = (torrent.progress * 100).toFixed(2);
-      const etaSeconds = Math.round(torrent.timeRemaining / 1000);
-      const eta = Number.isFinite(etaSeconds) ? `${etaSeconds}s` : "Unknown";
+  if (existingTorrent) {
+    if (existingTorrent.ready && existingTorrent.pieces.length > 0) {
+      existingTorrent.select(0, existingTorrent.pieces.length - 1)
+    }
 
-      console.log(
-        `Progress: ${progress}% | Peers: ${torrent.numPeers} | Down: ${torrent.downloadSpeed} B/s | Up: ${torrent.uploadSpeed} B/s | ETA: ${eta}`,
-      );
-    }, 1000);
+    return `Download resumed for ${existingTorrent.name || "selected torrent"}`
+  }
 
-    torrent.on('done', () => {
-      clearInterval(progressInterval);
-      console.log(`Download finished: ${torrent.name}`);
-    })
+  torrentClient.add(
+    magnet,
+    {
+      path: folderPath,
+      strategy: "rarest",
+      announce: ADDITIONAL_TRACKERS,
+    },
+    (torrent) => {
+      console.log(`Started downloading: ${torrent.name}`)
+      console.log(`Saving to: ${folderPath}`)
+    },
+  )
 
-  });
-
-  return `Download started for magnet URI: ${magnet} to folder: ${folderPath}`;
-});
-
+  return "Download started"
+})
 
 app.whenReady().then(async () => {
   await loadWebTorrent()
-  torrentClient = new WebTorrent()
+  await loadTrackerClient()
+  torrentClient = new WebTorrent({
+    maxConns: 150,
+    utp: false,
+  })
 
   createWindow()
 

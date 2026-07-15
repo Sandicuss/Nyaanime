@@ -5,5 +5,6 @@ contextBridge.exposeInMainWorld('myAPI', {
   // Expose a function that wraps IPC invoking
   fetchData: (payload) => ipcRenderer.invoke('request-system-data', payload),
   chooseDownloadFolder: () => ipcRenderer.invoke('choose-download-folder'),
+  getReleaseLiveStats: (releases) => ipcRenderer.invoke('get-release-live-stats', releases),
   startDownload: (magnet, folderPath) => ipcRenderer.invoke('start-download', magnet, folderPath),
 });

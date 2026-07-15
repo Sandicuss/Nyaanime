@@ -34,6 +34,18 @@ body {
   margin: 0 0 8px;
 }
 
+.release-stats {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(88px, max-content));
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.release-stats span {
+  display: grid;
+  gap: 2px;
+}
+
 .torrent-details {
   padding: 24px;
 }
