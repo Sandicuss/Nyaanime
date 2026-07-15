@@ -1,0 +1,9 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+// Expose to the global window object under the key 'myAPI'
+contextBridge.exposeInMainWorld('myAPI', {
+  // Expose a function that wraps IPC invoking
+  fetchData: (payload) => ipcRenderer.invoke('request-system-data', payload),
+  chooseDownloadFolder: () => ipcRenderer.invoke('choose-download-folder'),
+  startDownload: (magnet, folderPath) => ipcRenderer.invoke('start-download', magnet, folderPath),
+});

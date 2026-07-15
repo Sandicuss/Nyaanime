@@ -1,0 +1,64 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+}
+
+.anime-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.episode-list {
+  margin-top: 32px;
+}
+
+.episode-card {
+  display: flex;
+  gap: 16px;
+  margin-bottom: 16px;
+  cursor: pointer;
+}
+
+.episode-card img {
+  width: 180px;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+}
+
+.episode-card h3 {
+  margin: 0 0 8px;
+}
+
+.torrent-details {
+  padding: 24px;
+}
+
+.torrent-summary {
+  display: grid;
+  gap: 12px;
+  max-width: 760px;
+}
+
+.torrent-summary div {
+  border-bottom: 1px solid #ddd;
+  padding-bottom: 12px;
+}
+
+.torrent-summary dt {
+  font-weight: 700;
+}
+
+.torrent-summary dd {
+  margin: 4px 0 0;
+}
+
+.torrent-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 24px;
+}
