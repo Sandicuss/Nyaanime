@@ -3,6 +3,7 @@ const { app, BrowserWindow, ipcMain, dialog } = require('electron')
 let WebTorrent = null
 let TrackerClient = null
 let torrentClient = null
+const downloadLogIntervals = new Map()
 
 const ADDITIONAL_TRACKERS = [
   "udp://tracker.opentrackr.org:1337/announce",
@@ -111,6 +112,73 @@ function scrapeTracker(infoHash, announce) {
       })
     })
   })
+}
+
+function formatEta(milliseconds) {
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) {
+    return "Unknown"
+  }
+
+  const totalSeconds = Math.round(milliseconds / 1000)
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+
+  return `${minutes}m ${seconds}s`
+}
+
+function getConnectedSeederCount(torrent) {
+  if (!torrent.ready || !torrent.pieces?.length || !Array.isArray(torrent.wires)) {
+    return 0
+  }
+
+  return torrent.wires.filter((wire) => {
+    if (!wire.peerPieces || typeof wire.peerPieces.get !== "function") {
+      return false
+    }
+
+    for (let index = 0; index < torrent.pieces.length; index += 1) {
+      if (!wire.peerPieces.get(index)) {
+        return false
+      }
+    }
+
+    return true
+  }).length
+}
+
+function startDownloadProgressLogs(torrent) {
+  const key = torrent.infoHash || torrent.magnetURI
+
+  if (downloadLogIntervals.has(key)) {
+    return
+  }
+
+  const logProgress = () => {
+    console.log(
+      `Progress: ${(torrent.progress * 100).toFixed(2)}% | ETA: ${formatEta(torrent.timeRemaining)} | Seeders: ${getConnectedSeederCount(torrent)}`,
+    )
+  }
+
+  const stopLogs = () => {
+    const interval = downloadLogIntervals.get(key)
+
+    if (interval) {
+      clearInterval(interval)
+      downloadLogIntervals.delete(key)
+    }
+  }
+
+  logProgress()
+
+  const interval = setInterval(logProgress, 1000)
+  downloadLogIntervals.set(key, interval)
+
+  torrent.once("done", () => {
+    logProgress()
+    stopLogs()
+  })
+
+  torrent.once("error", stopLogs)
 }
 
 async function getLiveReleaseStats(release) {
@@ -228,6 +296,8 @@ ipcMain.handle("start-download", async (event, magnet, folderPath) => {
       existingTorrent.select(0, existingTorrent.pieces.length - 1)
     }
 
+    startDownloadProgressLogs(existingTorrent)
+
     return `Download resumed for ${existingTorrent.name || "selected torrent"}`
   }
 
@@ -241,6 +311,7 @@ ipcMain.handle("start-download", async (event, magnet, folderPath) => {
     (torrent) => {
       console.log(`Started downloading: ${torrent.name}`)
       console.log(`Saving to: ${folderPath}`)
+      startDownloadProgressLogs(torrent)
     },
   )
 

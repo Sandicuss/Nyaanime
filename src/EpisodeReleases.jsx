@@ -52,7 +52,7 @@ function formatReleaseDate(release) {
 function getLiveSeederSortValue(release, liveStatsByReleaseKey) {
   const liveStats = liveStatsByReleaseKey[getReleaseKey(release)];
 
-  if (!liveStats || !liveStats.ok || liveStats.workingTrackers === 0) {
+  if (!liveStats || !liveStats.ok) {
     return -1;
   }
 
@@ -181,8 +181,7 @@ function EpisodeReleases({ episode, anidbAnimeId, onSelectRelease }) {
         sortedReleases.map((release) => {
           const releaseKey = getReleaseKey(release);
           const liveStats = liveStatsByReleaseKey[releaseKey];
-          const hasLiveStats =
-            liveStats?.ok && liveStats.workingTrackers > 0;
+          const hasLiveStats = liveStats?.ok;
 
           return (
             <button
