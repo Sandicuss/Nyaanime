@@ -1,11 +1,27 @@
 function AnimeCard({ anime, onSelect }) {
-    const title = anime.title.english || anime.title.romaji;
+  const title = anime.title.english || anime.title.romaji;
+  const episodeLabel = anime.latestEpisode
+    ? `Ep ${anime.latestEpisode}${anime.episodes ? `/${anime.episodes}` : ""}`
+    : null;
 
-    return (
-        <article className="anime-card" onClick={() => onSelect(anime)}>
-            <img src={anime.coverImage.large} alt={title} />
-            <h2>{title}</h2>
-            </article>
-    )
+  return (
+    <button
+      type="button"
+      className="anime-card"
+      onClick={() => onSelect(anime)}
+    >
+      <span className="anime-card-image">
+        <img src={anime.coverImage.large} alt={title} />
+        {episodeLabel && <span className="episode-badge">{episodeLabel}</span>}
+      </span>
+      <span className="anime-card-copy">
+        <strong>{title}</strong>
+        <span>
+          {anime.seasonYear ?? "Year unknown"} / {anime.format ?? "Anime"}
+        </span>
+      </span>
+    </button>
+  );
 }
+
 export default AnimeCard;

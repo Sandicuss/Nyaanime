@@ -5,11 +5,18 @@ import EpisodeList from "./EpisodeList.jsx";
 function AnimeDetails({ anime, onBack, onSelectRelease }) {
   const [episodes, setEpisodes] = useState([]);
   const [anidbAnimeId, setAnidbAnimeId] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
   const title = anime.title.english || anime.title.romaji;
+  const description = (anime.description ?? "No synopsis available.")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<[^>]*>/g, "");
 
   useEffect(() => {
     async function loadEpisodes() {
       try {
+        setLoading(true);
+        setError(null);
         const mappingData = await getAnimeMapping(anime.id);
         setAnidbAnimeId(mappingData.mappings?.anidb_id ?? null);
         const episodeList = Object.values(mappingData.episodes || {});
@@ -21,37 +28,65 @@ function AnimeDetails({ anime, onBack, onSelectRelease }) {
         );
 
         setEpisodes(episodeList);
-
-        console.log("Full mapping:", mappingData);
-        console.log("Episodes:", mappingData.episodes);
       } catch (error) {
-        console.error(error);
+        setError(error.message || "Could not load episodes.");
+      } finally {
+        setLoading(false);
       }
     }
 
     loadEpisodes();
   }, [anime.id]);
+
   return (
     <main className="anime-details">
-      <button onClick={onBack}>Back</button>
+      <button type="button" className="back-button" onClick={onBack}>
+        Back
+      </button>
 
-      <img src={anime.coverImage.large} alt={`${title} cover`} />
+      <section className="details-header">
+        <img
+          className="details-cover"
+          src={anime.coverImage.large}
+          alt={`${title} cover`}
+        />
 
-      <h1>{title}</h1>
+        <div className="details-copy">
+          <p className="eyebrow">
+            {anime.seasonYear ?? "Year unknown"} / {anime.format ?? "Anime"}
+          </p>
+          <h1>{title}</h1>
+          <p className="anime-description">{description}</p>
 
-      <p>{anime.description}</p>
+          <div className="anime-facts">
+            <span>{anime.episodes ?? "?"} episodes</span>
+            <span>{anime.duration ?? "?"} min</span>
+            <span>{anime.status?.replaceAll("_", " ") ?? "Status unknown"}</span>
+          </div>
 
-      <p>Episodes: {anime.episodes}</p>
-      <p>Year: {anime.seasonYear}</p>
-      <p>Format: {anime.format}</p>
-      <p>Episode duration: {anime.duration} minutes</p>
-      <p>Genres: {anime.genres.join(", ")}</p>
-      <p>AniList ID: {anime.id}</p>
-      <EpisodeList
-        episodes={episodes}
-        anidbAnimeId={anidbAnimeId}
-        onSelectRelease={onSelectRelease}
-      />
+          <div className="genre-list">
+            {anime.genres.map((genre) => (
+              <span key={genre}>{genre}</span>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {loading ? (
+        <div className="status-block section-status">
+          <span className="spinner" aria-hidden="true" />
+          <p>Loading episodes...</p>
+        </div>
+      ) : error ? (
+        <p className="error-message">{error}</p>
+      ) : (
+        <EpisodeList
+          episodes={episodes}
+          anidbAnimeId={anidbAnimeId}
+          animeTitle={title}
+          onSelectRelease={onSelectRelease}
+        />
+      )}
     </main>
   );
 }

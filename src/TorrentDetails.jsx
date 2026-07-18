@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 function formatBytes(bytes) {
   const number = Number(bytes);
@@ -15,101 +15,405 @@ function formatBytes(bytes) {
 }
 
 function getEpisodeTitle(episode) {
-  return (
-    episode?.title?.en ||
-    episode?.nameTvdb ||
-    `${episode?.type ?? "Episode"} ${episode?.episode ?? ""}`
-  );
+  const title = episode?.title?.en || episode?.nameTvdb || "Untitled";
+  const episodeNumber = String(episode?.episode ?? "");
+  const entryLabel = /^\d+$/.test(episodeNumber)
+    ? `Episode ${episodeNumber}`
+    : `${episode?.type ?? "Entry"} ${episodeNumber}`;
+
+  return `${title} - ${entryLabel}`;
 }
 
-function TorrentDetails({ anime, episode, release, onBack, onWatch }) {
+function formatSpeed(bytesPerSecond) {
+  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) {
+    return "0 B/s";
+  }
+
+  return `${formatBytes(bytesPerSecond)}/s`;
+}
+
+function getFilePath(file) {
+  return file.path || file.name;
+}
+
+function getEpisodeMatchScore(file, episode) {
+  const episodeNumber = Number(episode?.episode);
+
+  if (!Number.isInteger(episodeNumber) || episodeNumber < 0) {
+    return 0;
+  }
+
+  const fileName = file.name.replace(/\.[^.]+$/, "");
+  const escapedEpisode = String(episodeNumber).replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&",
+  );
+  const patterns = [
+    { pattern: new RegExp(`S\\d{1,2}E0*${escapedEpisode}\\b`, "i"), score: 120 },
+    { pattern: new RegExp(`\\b(?:episode|ep)\\s*0*${escapedEpisode}\\b`, "i"), score: 100 },
+    {
+      pattern: new RegExp(
+        `(?:^|[\\s._()\\[\\]-])0*${escapedEpisode}(?:v\\d+)?(?:$|[\\s._()\\[\\]-])`,
+        "i",
+      ),
+      score: 60,
+    },
+  ];
+
+  return patterns.find(({ pattern }) => pattern.test(fileName))?.score ?? 0;
+}
+
+function TorrentDetails({
+  anime,
+  episode,
+  release,
+  selectedFileIndex,
+  onBack,
+  onFileSelectionChange,
+  onWatch,
+}) {
   const [statusMessage, setStatusMessage] = useState("");
+  const [downloadLoading, setDownloadLoading] = useState(false);
+  const [downloadFolderPath, setDownloadFolderPath] = useState("");
+  const [downloadProgress, setDownloadProgress] = useState(null);
+  const [torrentMetadata, setTorrentMetadata] = useState(null);
+  const [metadataLoading, setMetadataLoading] = useState(false);
+  const [metadataError, setMetadataError] = useState(null);
+  const [fileFilter, setFileFilter] = useState("");
+  const selectedFileIndexRef = useRef(selectedFileIndex);
   const animeTitle = anime.title.english || anime.title.romaji;
   const episodeTitle = getEpisodeTitle(episode);
+  const isBatchRelease = Boolean(release.isBatchRelease || release.is_batch);
+  const videoFiles = (torrentMetadata?.files ?? [])
+    .filter((file) => file.isVideo)
+    .map((file) => ({
+      ...file,
+      matchScore: getEpisodeMatchScore(file, episode),
+    }))
+    .sort((a, b) => b.matchScore - a.matchScore || a.index - b.index);
+  const normalizedFilter = fileFilter.trim().toLowerCase();
+  const visibleVideoFiles = videoFiles.filter((file) =>
+    getFilePath(file).toLowerCase().includes(normalizedFilter),
+  );
+  const selectedVideoFile = videoFiles.find(
+    (file) => file.index === selectedFileIndex,
+  );
+  const fileSelectionReady = !isBatchRelease || Boolean(selectedVideoFile);
+
+  useEffect(() => {
+    selectedFileIndexRef.current = selectedFileIndex;
+  }, [selectedFileIndex]);
+
+  useEffect(() => {
+    if (!isBatchRelease) {
+      return undefined;
+    }
+
+    let canceled = false;
+
+    async function inspectBatch() {
+      try {
+        setMetadataLoading(true);
+        setMetadataError(null);
+        setTorrentMetadata(null);
+        setFileFilter("");
+        const metadata = await window.myAPI.inspectWatchTorrent(
+          release.magnet_uri,
+        );
+
+        if (canceled) {
+          return;
+        }
+
+        if (metadata.error) {
+          setMetadataError(metadata.error);
+          return;
+        }
+
+        setTorrentMetadata(metadata);
+        const files = (metadata.files ?? [])
+          .filter((file) => file.isVideo)
+          .map((file) => ({
+            ...file,
+            matchScore: getEpisodeMatchScore(file, episode),
+          }));
+        const topScore = Math.max(0, ...files.map((file) => file.matchScore));
+        const likelyMatches = files.filter(
+          (file) => topScore > 0 && file.matchScore === topScore,
+        );
+        const currentSelectionStillExists = files.some(
+          (file) => file.index === selectedFileIndexRef.current,
+        );
+
+        if (!currentSelectionStillExists) {
+          if (likelyMatches.length === 1) {
+            onFileSelectionChange(likelyMatches[0].index);
+          } else if (files.length === 1) {
+            onFileSelectionChange(files[0].index);
+          } else {
+            onFileSelectionChange(null);
+          }
+        }
+      } catch (inspectionError) {
+        if (!canceled) {
+          setMetadataError(
+            inspectionError.message || "Could not inspect this batch torrent.",
+          );
+        }
+      } finally {
+        if (!canceled) {
+          setMetadataLoading(false);
+        }
+      }
+    }
+
+    inspectBatch();
+
+    return () => {
+      canceled = true;
+    };
+  }, [
+    episode,
+    isBatchRelease,
+    onFileSelectionChange,
+    release.magnet_uri,
+  ]);
+
+  useEffect(() => {
+    if (!window.myAPI?.onDownloadProgress) {
+      return undefined;
+    }
+
+    return window.myAPI.onDownloadProgress((progress) => {
+      setDownloadProgress(progress);
+
+      if (progress.status === "complete") {
+        setStatusMessage("Download complete. Seeding has stopped.");
+      } else if (progress.status === "error") {
+        setStatusMessage("The download stopped because of an error.");
+      }
+    });
+  }, []);
 
   function handleWatch() {
-    console.log("Watch requested:", { anime, episode, release });
-    onWatch();
-
+    onWatch(selectedFileIndex);
   }
 
   async function handleDownload() {
-    console.log("Download requested:", { anime, episode, release });
-    setStatusMessage("Choose a download folder.");
-    const downloadFolder = await window.myAPI.chooseDownloadFolder();
-    if (!downloadFolder.canceled) {
-      console.log("Selected download folder:", downloadFolder.filePaths[0]);
-    } else {
-      console.log("Download folder selection was canceled.");
-      return;
+    try {
+      setDownloadLoading(true);
+      setStatusMessage("Choose a download folder.");
+      const downloadFolder = await window.myAPI.chooseDownloadFolder();
+
+      if (downloadFolder.canceled) {
+        setStatusMessage("");
+        return;
+      }
+
+      setDownloadFolderPath(downloadFolder.filePaths[0]);
+      setDownloadProgress(null);
+      setStatusMessage("Starting download...");
+      const response = await window.myAPI.startDownload(
+        release.magnet_uri,
+        downloadFolder.filePaths[0],
+        isBatchRelease ? selectedFileIndex : null,
+      );
+      if (response?.error) {
+        setStatusMessage(response.error);
+        return;
+      }
+
+      setStatusMessage(response?.message ?? "Download started.");
+    } catch (error) {
+      setStatusMessage(error.message || "Could not start the download.");
+    } finally {
+      setDownloadLoading(false);
     }
-    // const response = await window.myAPI.fetchData(release.magnet_uri);
-    const response = await window.myAPI.startDownload(release.magnet_uri, downloadFolder.filePaths[0]);
-    console.log("Response from backend:", response);
-    setStatusMessage(response);
   }
 
   return (
     <main className="torrent-details">
-      <button type="button" onClick={onBack}>
+      <button type="button" className="back-button" onClick={onBack}>
         Back
       </button>
 
-      <h1>Torrent Details</h1>
-
-      <dl className="torrent-summary">
-        <div>
-          <dt>Anime</dt>
-          <dd>{animeTitle}</dd>
-        </div>
+      <section className="torrent-layout">
+        <img src={anime.coverImage.large} alt={`${animeTitle} cover`} />
 
         <div>
-          <dt>Episode</dt>
-          <dd>{episodeTitle}</dd>
+          <p className="eyebrow">{episodeTitle}</p>
+          <h1>{animeTitle}</h1>
+          <p className="selected-release-title">{release.title}</p>
+
+          <dl className="torrent-summary">
+            <div>
+              <dt>Quality</dt>
+              <dd>{release.quality ?? "Unknown"}</dd>
+            </div>
+            <div>
+              <dt>Group</dt>
+              <dd>{release.group ?? "Unknown"}</dd>
+            </div>
+            <div>
+              <dt>{isBatchRelease ? "Batch size" : "Size"}</dt>
+              <dd>{formatBytes(release.total_size)}</dd>
+            </div>
+          </dl>
+
+          {isBatchRelease && (
+            <section className="batch-file-picker">
+              <div className="batch-file-heading">
+                <div>
+                  <p className="eyebrow">Choose one video</p>
+                  <h2>Select the episode file</h2>
+                </div>
+                {torrentMetadata && (
+                  <span>{videoFiles.length} video files</span>
+                )}
+              </div>
+
+              {metadataLoading ? (
+                <div className="status-block compact-status">
+                  <span className="spinner" aria-hidden="true" />
+                  <p>Reading the batch file list...</p>
+                </div>
+              ) : metadataError ? (
+                <p className="error-message">{metadataError}</p>
+              ) : videoFiles.length === 0 ? (
+                <p className="empty-message">
+                  No supported video files were found in this batch.
+                </p>
+              ) : (
+                <>
+                  {videoFiles.length > 8 && (
+                    <label className="batch-file-search">
+                      <span>Filter files</span>
+                      <input
+                        type="search"
+                        placeholder={`Try ${episode.episode} or a season name`}
+                        value={fileFilter}
+                        onChange={(event) => setFileFilter(event.target.value)}
+                      />
+                    </label>
+                  )}
+
+                  <div className="batch-file-list" role="radiogroup">
+                    {visibleVideoFiles.map((file) => (
+                      <label
+                        className={`batch-file-option${
+                          file.index === selectedFileIndex ? " is-selected" : ""
+                        }`}
+                        key={file.index}
+                      >
+                        <input
+                          type="radio"
+                          name="batch-video-file"
+                          checked={file.index === selectedFileIndex}
+                          onChange={() => onFileSelectionChange(file.index)}
+                        />
+                        <span>
+                          <strong>{getFilePath(file)}</strong>
+                          <small>{formatBytes(file.length)}</small>
+                        </span>
+                        {file.matchScore > 0 && <b>Episode match</b>}
+                      </label>
+                    ))}
+                  </div>
+
+                  {visibleVideoFiles.length === 0 && (
+                    <p className="empty-message">No files match that filter.</p>
+                  )}
+
+                  {selectedVideoFile ? (
+                    <p className="selected-batch-file">
+                      Selected: <strong>{getFilePath(selectedVideoFile)}</strong>
+                    </p>
+                  ) : (
+                    <p className="batch-selection-help">
+                      Choose the file that matches {episodeTitle}. Nothing starts
+                      downloading until you press Watch or Download.
+                    </p>
+                  )}
+                </>
+              )}
+            </section>
+          )}
+
+          <div className="torrent-actions">
+            <button
+              type="button"
+              className="primary-button"
+              disabled={!fileSelectionReady}
+              onClick={handleWatch}
+            >
+              Watch now
+            </button>
+
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={downloadLoading || !fileSelectionReady}
+              onClick={handleDownload}
+            >
+              {downloadLoading
+                ? "Starting..."
+                : isBatchRelease
+                  ? "Download episode"
+                  : "Download"}
+            </button>
+          </div>
+
+          {statusMessage && <p className="status-message">{statusMessage}</p>}
+
+          {downloadProgress && (
+            <section className="download-progress-panel" aria-live="polite">
+              <div className="download-progress-heading">
+                <div>
+                  <span>
+                    {downloadProgress.status === "complete"
+                      ? "Complete"
+                      : "Downloading"}
+                  </span>
+                  <strong>{downloadProgress.name || release.title}</strong>
+                </div>
+                <b>{(downloadProgress.progress * 100).toFixed(1)}%</b>
+              </div>
+
+              <progress max="1" value={downloadProgress.progress} />
+
+              <dl className="download-stats">
+                <div>
+                  <dt>Downloaded</dt>
+                  <dd>
+                    {formatBytes(downloadProgress.downloaded)} /{" "}
+                    {formatBytes(downloadProgress.totalSize)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Speed</dt>
+                  <dd>{formatSpeed(downloadProgress.downloadSpeed)}</dd>
+                </div>
+                <div>
+                  <dt>ETA</dt>
+                  <dd>
+                    {downloadProgress.status === "complete"
+                      ? "Finished"
+                      : downloadProgress.eta}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Peers</dt>
+                  <dd>{downloadProgress.peers ?? 0}</dd>
+                </div>
+              </dl>
+
+              {downloadFolderPath && (
+                <p className="download-location">Saving to {downloadFolderPath}</p>
+              )}
+            </section>
+          )}
         </div>
-
-        <div>
-          <dt>Release</dt>
-          <dd>{release.title}</dd>
-        </div>
-
-        <div>
-          <dt>Quality</dt>
-          <dd>{release.quality ?? "Unknown quality"}</dd>
-        </div>
-
-        <div>
-          <dt>Group</dt>
-          <dd>{release.group ?? "Unknown group"}</dd>
-        </div>
-
-        <div>
-          <dt>Size</dt>
-          <dd>{formatBytes(release.total_size)}</dd>
-        </div>
-
-        <div>
-          <dt>Reported seeders</dt>
-          <dd>{release.seeders ?? 0}</dd>
-        </div>
-
-        <div>
-          <dt>Reported leechers</dt>
-          <dd>{release.leechers ?? 0}</dd>
-        </div>
-      </dl>
-
-      <div className="torrent-actions">
-        <button type="button" onClick={handleWatch}>
-          Watch
-        </button>
-
-        <button type="button" onClick={handleDownload}>
-          Download
-        </button>
-      </div>
-
-      {statusMessage && <p>{statusMessage}</p>}
+      </section>
     </main>
   );
 }

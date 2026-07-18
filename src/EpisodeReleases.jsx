@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getEpisodeReleases } from "./releases.js";
+import { getBatchReleases, getEpisodeReleases } from "./releases.js";
 
 function formatBytes(bytes) {
   const number = Number(bytes);
@@ -59,10 +59,95 @@ function getLiveSeederSortValue(release, liveStatsByReleaseKey) {
   return liveStats.liveSeeders ?? 0;
 }
 
-function EpisodeReleases({ episode, anidbAnimeId, onSelectRelease }) {
+function sortReleases(releases, liveStatsByReleaseKey) {
+  return [...releases].sort((a, b) => {
+    const liveSeederDifference =
+      getLiveSeederSortValue(b, liveStatsByReleaseKey) -
+      getLiveSeederSortValue(a, liveStatsByReleaseKey);
+
+    if (liveSeederDifference !== 0) {
+      return liveSeederDifference;
+    }
+
+    return (
+      (b.torrent_downloaded_count ?? 0) -
+      (a.torrent_downloaded_count ?? 0)
+    );
+  });
+}
+
+function statsAreReady(releases, liveStatsByReleaseKey) {
+  return releases.every((release) =>
+    Object.prototype.hasOwnProperty.call(
+      liveStatsByReleaseKey,
+      getReleaseKey(release),
+    ),
+  );
+}
+
+function ReleaseCard({ episode, liveStats, onSelectRelease, release }) {
+  const seeders = liveStats
+    ? liveStats.ok
+      ? liveStats.liveSeeders
+      : "Unavailable"
+    : "...";
+  const leechers = liveStats
+    ? liveStats.ok
+      ? liveStats.liveLeechers
+      : "Unavailable"
+    : "...";
+
+  return (
+    <button
+      type="button"
+      className={`release-card${release.isBatchRelease ? " batch-release-card" : ""}`}
+      onClick={() => onSelectRelease(release, episode)}
+    >
+      <span className="release-title-row">
+        <strong>{release.title}</strong>
+        <span className="release-badges">
+          {release.isBatchRelease && <b className="batch-badge">Batch</b>}
+          {release.quality && <b>{release.quality}</b>}
+        </span>
+      </span>
+
+      <div className="release-stats">
+        <span>
+          <b>Size</b>
+          {formatBytes(release.total_size)}
+        </span>
+        <span>
+          <b>Date</b>
+          {formatReleaseDate(release)}
+        </span>
+        <span>
+          <b>Seeders</b>
+          {seeders}
+        </span>
+        <span>
+          <b>Leechers</b>
+          {leechers}
+        </span>
+        <span>
+          <b>Downloads</b>
+          {release.torrent_downloaded_count ?? 0}
+        </span>
+      </div>
+    </button>
+  );
+}
+
+function EpisodeReleases({
+  episode,
+  anidbAnimeId,
+  animeTitle,
+  onSelectRelease,
+}) {
   const [releases, setReleases] = useState([]);
+  const [batchReleases, setBatchReleases] = useState([]);
+  const [batchStatus, setBatchStatus] = useState("idle");
+  const [batchError, setBatchError] = useState(null);
   const [liveStatsByReleaseKey, setLiveStatsByReleaseKey] = useState({});
-  const [liveStatsLoading, setLiveStatsLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -73,6 +158,10 @@ function EpisodeReleases({ episode, anidbAnimeId, onSelectRelease }) {
       try {
         setLoading(true);
         setError(null);
+        setBatchError(null);
+        setBatchReleases([]);
+        setBatchStatus("idle");
+        setLiveStatsByReleaseKey({});
 
         const results = await getEpisodeReleases({
           anidbAnimeId,
@@ -82,7 +171,26 @@ function EpisodeReleases({ episode, anidbAnimeId, onSelectRelease }) {
         });
 
         setReleases(results);
-        setLiveStatsByReleaseKey({});
+
+        if (results.length === 0) {
+          setBatchStatus("loading");
+
+          try {
+            const batches = await getBatchReleases({
+              anidbAnimeId,
+              animeTitle,
+              signal: controller.signal,
+            });
+
+            setBatchReleases(batches);
+            setBatchStatus("loaded");
+          } catch (batchRequestError) {
+            if (batchRequestError.name !== "AbortError") {
+              setBatchError(batchRequestError.message);
+              setBatchStatus("error");
+            }
+          }
+        }
       } catch (requestError) {
         if (requestError.name !== "AbortError") {
           setError(requestError.message);
@@ -99,37 +207,64 @@ function EpisodeReleases({ episode, anidbAnimeId, onSelectRelease }) {
     return () => {
       controller.abort();
     };
-  }, [anidbAnimeId, episode.anidbEid]);
+  }, [anidbAnimeId, animeTitle, episode.anidbEid]);
 
   useEffect(() => {
     let canceled = false;
+    const releasesToCheck = [...releases, ...batchReleases];
 
     async function loadLiveStats() {
-      if (releases.length === 0 || !window.myAPI?.getReleaseLiveStats) {
+      if (releasesToCheck.length === 0) {
         return;
       }
 
-      setLiveStatsLoading(true);
+      if (!window.myAPI?.getReleaseLiveStats) {
+        setLiveStatsByReleaseKey((currentStats) => {
+          const nextStats = { ...currentStats };
+
+          for (const release of releasesToCheck) {
+            nextStats[getReleaseKey(release)] = {
+              key: getReleaseKey(release),
+              ok: false,
+            };
+          }
+
+          return nextStats;
+        });
+        return;
+      }
 
       try {
-        const results = await window.myAPI.getReleaseLiveStats(releases);
+        const results = await window.myAPI.getReleaseLiveStats(releasesToCheck);
 
         if (canceled) {
           return;
         }
 
-        const nextLiveStatsByReleaseKey = {};
+        setLiveStatsByReleaseKey((currentStats) => {
+          const nextStats = { ...currentStats };
 
-        for (const result of results) {
-          nextLiveStatsByReleaseKey[result.key] = result;
-        }
+          for (const result of results) {
+            nextStats[result.key] = result;
+          }
 
-        setLiveStatsByReleaseKey(nextLiveStatsByReleaseKey);
+          return nextStats;
+        });
       } catch (statsError) {
-        console.error("Could not load live release stats:", statsError);
-      } finally {
         if (!canceled) {
-          setLiveStatsLoading(false);
+          console.error("Could not load live release stats:", statsError);
+          setLiveStatsByReleaseKey((currentStats) => {
+            const nextStats = { ...currentStats };
+
+            for (const release of releasesToCheck) {
+              nextStats[getReleaseKey(release)] = {
+                key: getReleaseKey(release),
+                ok: false,
+              };
+            }
+
+            return nextStats;
+          });
         }
       }
     }
@@ -139,12 +274,41 @@ function EpisodeReleases({ episode, anidbAnimeId, onSelectRelease }) {
     return () => {
       canceled = true;
     };
-  }, [releases]);
+  }, [batchReleases, releases]);
+
+  async function handleLoadBatchReleases() {
+    const controller = new AbortController();
+
+    try {
+      setBatchStatus("loading");
+      setBatchError(null);
+      const batches = await getBatchReleases({
+        anidbAnimeId,
+        animeTitle,
+        signal: controller.signal,
+      });
+
+      setBatchReleases(batches);
+      setBatchStatus("loaded");
+    } catch (requestError) {
+      if (requestError.name !== "AbortError") {
+        setBatchError(requestError.message);
+        setBatchStatus("error");
+      }
+    }
+  }
 
   if (loading) {
     return (
       <section className="episode-releases">
-        <p>Loading releases...</p>
+        <div className="status-block compact-status">
+          <span className="spinner" aria-hidden="true" />
+          <p>
+            {batchStatus === "loading"
+              ? "No single release found. Checking batch torrents..."
+              : "Finding releases..."}
+          </p>
+        </div>
       </section>
     );
   }
@@ -157,71 +321,106 @@ function EpisodeReleases({ episode, anidbAnimeId, onSelectRelease }) {
     );
   }
 
-  const sortedReleases = [...releases].sort((a, b) => {
-    const liveSeederDifference =
-      getLiveSeederSortValue(b, liveStatsByReleaseKey) -
-      getLiveSeederSortValue(a, liveStatsByReleaseKey);
+  const releaseStatsReady = statsAreReady(
+    releases,
+    liveStatsByReleaseKey,
+  );
+  const batchStatsReady = statsAreReady(
+    batchReleases,
+    liveStatsByReleaseKey,
+  );
 
-    if (liveSeederDifference !== 0) {
-      return liveSeederDifference;
-    }
-
+  if (releases.length > 0 && !releaseStatsReady) {
     return (
-      (b.torrent_downloaded_count ?? 0) -
-      (a.torrent_downloaded_count ?? 0)
+      <section className="episode-releases">
+        <div className="status-block compact-status">
+          <span className="spinner" aria-hidden="true" />
+          <p>Checking availability and sorting releases...</p>
+        </div>
+      </section>
     );
-  });
+  }
+
+  const sortedReleases = sortReleases(releases, liveStatsByReleaseKey);
+  const sortedBatches = sortReleases(batchReleases, liveStatsByReleaseKey);
 
   return (
     <section className="episode-releases">
-      <h4>Available releases</h4>
-      {liveStatsLoading && <p>Checking live tracker seeders...</p>}
+      {sortedReleases.length > 0 && (
+        <>
+          <div className="release-heading">
+            <h4>Available releases</h4>
+            <span>Best availability first</span>
+          </div>
 
-      {sortedReleases.length > 0 ? (
-        sortedReleases.map((release) => {
-          const releaseKey = getReleaseKey(release);
-          const liveStats = liveStatsByReleaseKey[releaseKey];
-          const hasLiveStats = liveStats?.ok;
+          {sortedReleases.map((release) => (
+            <ReleaseCard
+              episode={episode}
+              key={getReleaseKey(release)}
+              liveStats={liveStatsByReleaseKey[getReleaseKey(release)]}
+              onSelectRelease={onSelectRelease}
+              release={release}
+            />
+          ))}
+        </>
+      )}
 
-          return (
-            <button
-              type="button"
-              className="release-card"
-              key={releaseKey}
-              onClick={() => {
-                console.log("Selected release:", release);
-                onSelectRelease(release, episode);
-              }}
-            >
-              <strong>{release.title}</strong>
+      {batchStatus === "idle" && sortedReleases.length > 0 && (
+        <button
+          type="button"
+          className="batch-discovery-button"
+          onClick={handleLoadBatchReleases}
+        >
+          <strong>Check batch torrents</strong>
+          <span>Useful when this episode is only available inside a season pack.</span>
+        </button>
+      )}
 
-              <div className="release-stats">
-                <span>
-                  <b>Size</b>
-                  {formatBytes(release.total_size)}
-                </span>
-                <span>
-                  <b>Date</b>
-                  {formatReleaseDate(release)}
-                </span>
-                <span>
-                  <b>Seeders</b>
-                  {hasLiveStats ? liveStats.liveSeeders : "..."}
-                </span>
-                <span>
-                  <b>Leechers</b>
-                  {hasLiveStats ? liveStats.liveLeechers : "..."}
-                </span>
-                <span>
-                  <b>Downloads</b>
-                  {release.torrent_downloaded_count ?? 0}
-                </span>
-              </div>
-            </button>
-          );
-        })
-      ) : (
-        <p>No releases found for this episode.</p>
+      {batchStatus === "loading" && (
+        <div className="status-block compact-status batch-status">
+          <span className="spinner" aria-hidden="true" />
+          <p>Looking for season and series batches...</p>
+        </div>
+      )}
+
+      {batchStatus === "loaded" && sortedBatches.length > 0 && (
+        <div className="batch-release-section">
+          <div className="release-heading">
+            <h4>Batch torrents</h4>
+            <span>Choose a torrent, then pick one video file</span>
+          </div>
+
+          {!batchStatsReady ? (
+            <div className="status-block compact-status">
+              <span className="spinner" aria-hidden="true" />
+              <p>Checking batch availability...</p>
+            </div>
+          ) : (
+            sortedBatches.map((release) => (
+              <ReleaseCard
+                episode={episode}
+                key={getReleaseKey(release)}
+                liveStats={liveStatsByReleaseKey[getReleaseKey(release)]}
+                onSelectRelease={onSelectRelease}
+                release={release}
+              />
+            ))
+          )}
+        </div>
+      )}
+
+      {batchStatus === "loaded" && sortedBatches.length === 0 && (
+        <p className="batch-empty-message">
+          {sortedReleases.length > 0
+            ? "No matching batch torrents were found."
+            : "No single-episode or batch torrents were found."}
+        </p>
+      )}
+
+      {batchStatus === "error" && (
+        <p className="batch-empty-message">
+          Could not check batch torrents: {batchError}
+        </p>
       )}
     </section>
   );
