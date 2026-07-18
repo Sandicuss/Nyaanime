@@ -3,12 +3,14 @@ import { getJujutsuKaisen, getSwordArtOnline } from "./anilist.js";
 import AnimeCard from "./AnimeCard.jsx";
 import AnimeDetails from "./AnimeDetails.jsx";
 import TorrentDetails from "./TorrentDetails.jsx";
+import WatchPage from "./WatchPage.jsx";
 
 function App() {
   const [animeList, setAnimeList] = useState([]);
   const [selectedAnime, setSelectedAnime] = useState(null);
   const [selectedEpisode, setSelectedEpisode] = useState(null);
   const [selectedRelease, setSelectedRelease] = useState(null);
+  const [watchPageVisible, setWatchPageVisible] = useState(false);
 
   useEffect(() => {
     async function loadAnime() {
@@ -35,6 +37,9 @@ function App() {
     setSelectedRelease(release);
     setSelectedEpisode(episode);
   }
+  function handleWatchMode(){
+    setWatchPageVisible(true);
+  }
 
   function handleBackToAnimeList() {
     setSelectedAnime(null);
@@ -46,14 +51,28 @@ function App() {
     setSelectedRelease(null);
     setSelectedEpisode(null);
   }
+  function handleBackToTorrentDetails() {
+  setWatchPageVisible(false);
+}
+if (selectedAnime && selectedRelease && selectedEpisode && watchPageVisible) {
+  return (
+    <WatchPage
+      anime={selectedAnime}
+      episode={selectedEpisode}
+      release={selectedRelease}
+      onBack={handleBackToTorrentDetails}
+    />
+  );
+}
 
-  if (selectedAnime && selectedRelease) {
+  if (selectedAnime && selectedRelease && selectedEpisode) {
     return (
       <TorrentDetails
         anime={selectedAnime}
         episode={selectedEpisode}
         release={selectedRelease}
         onBack={handleBackToAnimeDetails}
+        onWatch={handleWatchMode}
       />
     );
   }

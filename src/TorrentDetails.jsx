@@ -22,14 +22,15 @@ function getEpisodeTitle(episode) {
   );
 }
 
-function TorrentDetails({ anime, episode, release, onBack }) {
+function TorrentDetails({ anime, episode, release, onBack, onWatch }) {
   const [statusMessage, setStatusMessage] = useState("");
   const animeTitle = anime.title.english || anime.title.romaji;
   const episodeTitle = getEpisodeTitle(episode);
 
   function handleWatch() {
     console.log("Watch requested:", { anime, episode, release });
-    setStatusMessage("Watch is not connected yet.");
+    onWatch();
+
   }
 
   async function handleDownload() {
