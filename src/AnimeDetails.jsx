@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { getAnimeMapping } from "./mapping.js";
+import { collectAnimeTitleAliases } from "./releaseMatching.js";
 import EpisodeList from "./EpisodeList.jsx";
 
-function AnimeDetails({ anime, onBack, onSelectRelease }) {
+function AnimeDetails({ anime, onBack, onBulkDownload, onSelectRelease }) {
   const [episodes, setEpisodes] = useState([]);
   const [anidbAnimeId, setAnidbAnimeId] = useState(null);
+  const [animeTitles, setAnimeTitles] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const title = anime.title.english || anime.title.romaji;
@@ -19,6 +21,7 @@ function AnimeDetails({ anime, onBack, onSelectRelease }) {
         setError(null);
         const mappingData = await getAnimeMapping(anime.id);
         setAnidbAnimeId(mappingData.mappings?.anidb_id ?? null);
+        setAnimeTitles(collectAnimeTitleAliases(anime, mappingData));
         const episodeList = Object.values(mappingData.episodes || {});
 
         episodeList.sort((a, b) =>
@@ -36,7 +39,7 @@ function AnimeDetails({ anime, onBack, onSelectRelease }) {
     }
 
     loadEpisodes();
-  }, [anime.id]);
+  }, [anime]);
 
   return (
     <main className="anime-details">
@@ -84,6 +87,8 @@ function AnimeDetails({ anime, onBack, onSelectRelease }) {
           episodes={episodes}
           anidbAnimeId={anidbAnimeId}
           animeTitle={title}
+          animeTitles={animeTitles}
+          onBulkDownload={onBulkDownload}
           onSelectRelease={onSelectRelease}
         />
       )}

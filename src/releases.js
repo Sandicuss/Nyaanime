@@ -1,4 +1,12 @@
+import {
+  classifyReleaseEpisodeTitle,
+  classifyReleaseSeriesTitle,
+  getReleaseTitleMatchPriority,
+} from "./releaseMatching.js";
+
 const preferredQualities = ["1080p", "720p"];
+const providerReleaseCache = new Map();
+const PROVIDER_CACHE_MILLISECONDS = 3 * 60 * 1000;
 
 function getReleaseGroup(title) {
   const match = title.match(/^\[([^\]]+)\]/);
@@ -47,7 +55,7 @@ function appearsToBeEnglishDub(title) {
   );
 }
 
-function getRejectionReasons(title) {
+function getRejectionReasons(title, episodeTitleMatch, seriesTitleMatch) {
   const quality = getQuality(title);
   const reasons = [];
 
@@ -63,20 +71,38 @@ function getRejectionReasons(title) {
     reasons.push("dubbed or dual audio");
   }
 
+  if (episodeTitleMatch?.status === "conflict") {
+    reasons.push(episodeTitleMatch.reason);
+  }
+
+  if (
+    seriesTitleMatch?.status === "exact" &&
+    seriesTitleMatch.episodeStatus === "conflict"
+  ) {
+    reasons.push(seriesTitleMatch.episodeReason);
+  }
+
   return reasons;
 }
 
 function normalizeRelease(release) {
   const title = release.title || "";
+  const seeders =
+    release.seeders ?? release.torrent_seeders ?? release.stats?.seeders;
+  const leechers =
+    release.leechers ?? release.torrent_leechers ?? release.stats?.leechers;
 
   return {
     ...release,
     group: release.release_group ?? getReleaseGroup(title) ?? "Unknown group",
     isBatchRelease: Boolean(release.is_batch || isBatch(title)),
     magnet_uri: release.magnet_uri ?? release.magnet,
+    leechers: Number.isFinite(Number(leechers)) ? Number(leechers) : null,
     num_files: release.num_files ?? release.file_count,
     quality: release.resolution ?? getQuality(title),
     timestamp: release.timestamp ?? release.date_added,
+    torrent_url: release.torrent_url ?? release.torrentUrl,
+    seeders: Number.isFinite(Number(seeders)) ? Number(seeders) : null,
     torrent_downloaded_count:
       release.torrent_downloaded_count ?? release.downloads,
     total_size: release.total_size ?? release.size_bytes,
@@ -115,11 +141,39 @@ function filterBatchReleases(releases) {
     .slice(0, 8);
 }
 
-function filterEpisodeReleases(releases) {
-  const matchingReleases = releases.filter((release) => {
+function filterEpisodeReleases(releases, expectedEpisode) {
+  const matchingReleases = releases.flatMap((release) => {
     const title = release.title || "";
+    const episodeTitleMatch = classifyReleaseEpisodeTitle(
+      title,
+      expectedEpisode,
+    );
+    const seriesTitleMatch = classifyReleaseSeriesTitle(
+      title,
+      expectedEpisode,
+    );
 
-    return getRejectionReasons(title).length === 0;
+    if (
+      getRejectionReasons(
+        title,
+        episodeTitleMatch,
+        seriesTitleMatch,
+      ).length > 0
+    ) {
+      return [];
+    }
+
+    return [
+      {
+        ...release,
+        episodeTitleMatch: episodeTitleMatch.status,
+        releaseMatchPriority: getReleaseTitleMatchPriority(
+          episodeTitleMatch.status,
+          seriesTitleMatch.status,
+        ),
+        seriesTitleMatch: seriesTitleMatch.status,
+      },
+    ];
   });
 
 
@@ -131,10 +185,15 @@ function filterEpisodeReleases(releases) {
     const key = `${group}-${quality}`;
 
     const existingRelease = bestReleaseByGroupAndQuality.get(key);
+    const titleMatchDifference =
+      release.releaseMatchPriority -
+      (existingRelease?.releaseMatchPriority ?? 0);
 
     if (
       !existingRelease ||
-      (release.seeders ?? 0) > (existingRelease.seeders ?? 0)
+      titleMatchDifference > 0 ||
+      (titleMatchDifference === 0 &&
+        (release.seeders ?? 0) > (existingRelease.seeders ?? 0))
     ) {
       bestReleaseByGroupAndQuality.set(key, {
         ...release,
@@ -146,6 +205,13 @@ function filterEpisodeReleases(releases) {
 
   return Array.from(bestReleaseByGroupAndQuality.values()).sort(
     (a, b) => {
+      const titleMatchDifference =
+        (b.releaseMatchPriority ?? 0) - (a.releaseMatchPriority ?? 0);
+
+      if (titleMatchDifference !== 0) {
+        return titleMatchDifference;
+      }
+
       const seederDifference = (b.seeders ?? 0) - (a.seeders ?? 0);
 
       if (seederDifference !== 0) {
@@ -169,8 +235,15 @@ function filterEpisodeReleases(releases) {
 const TOSHO_BASE_URL = "https://feed.animetosho.xyz";
 
 async function requestProviderReleases(params, signal) {
+  const requestUrl = `${TOSHO_BASE_URL}/json/v1/releases?${params.toString()}`;
+  const cachedResult = providerReleaseCache.get(requestUrl);
+
+  if (cachedResult?.expiresAt > Date.now()) {
+    return cachedResult.value;
+  }
+
   const response = await fetch(
-    `${TOSHO_BASE_URL}/json/v1/releases?${params.toString()}`,
+    requestUrl,
     { signal },
   );
 
@@ -184,16 +257,28 @@ async function requestProviderReleases(params, signal) {
     throw new Error("Unexpected response from release provider.");
   }
 
-  return {
+  const result = {
     releases: payload.data.map(normalizeRelease),
     url: response.url,
   };
+
+  providerReleaseCache.set(requestUrl, {
+    expiresAt: Date.now() + PROVIDER_CACHE_MILLISECONDS,
+    value: result,
+  });
+
+  return result;
 }
 
 export async function getEpisodeReleases({
+  absoluteEpisodeNumber,
+  animeTitles = [],
   anidbAnimeId,
   anidbEpisodeId,
+  episodeNumber,
+  episodeTitles = [],
   quality = "all",
+  seasonNumber,
   signal,
 }) {
   if (!anidbAnimeId) {
@@ -205,6 +290,7 @@ export async function getEpisodeReleases({
   }
 
   const params = new URLSearchParams({
+    aid: String(anidbAnimeId),
     eid: String(anidbEpisodeId),
     limit: "100",
   });
@@ -215,7 +301,26 @@ export async function getEpisodeReleases({
 
   const { releases: data, url } = await requestProviderReleases(params, signal);
 
-  const filteredReleases = filterEpisodeReleases(data);
+  const expectedEpisode = {
+    absoluteEpisodeNumber,
+    animeTitles,
+    episodeNumber,
+    episodeTitles,
+    seasonNumber,
+  };
+  const filteredReleases = filterEpisodeReleases(data, expectedEpisode);
+  const titleConflicts = data
+    .map((release) => ({
+      match: classifyReleaseEpisodeTitle(release.title, expectedEpisode),
+      title: release.title || "Untitled release",
+    }))
+    .filter(({ match }) => match.status === "conflict");
+  const relatedSeriesTitles = data
+    .map((release) => ({
+      match: classifyReleaseSeriesTitle(release.title, expectedEpisode),
+      title: release.title || "Untitled release",
+    }))
+    .filter(({ match }) => match.status === "related");
 
   console.groupCollapsed(
     `[RELEASE DEBUG] AniDB anime ${anidbAnimeId}, episode ${anidbEpisodeId}`,
@@ -223,6 +328,24 @@ export async function getEpisodeReleases({
   console.log("AnimeTosho request:", url);
   console.log("Releases returned by AnimeTosho:", data.length);
   console.log("Releases remaining after local filters:", filteredReleases.length);
+
+  if (titleConflicts.length > 0) {
+    console.table(
+      titleConflicts.map(({ match, title }) => ({
+        reason: match.reason,
+        title,
+      })),
+    );
+  }
+
+  if (relatedSeriesTitles.length > 0) {
+    console.table(
+      relatedSeriesTitles.map(({ match, title }) => ({
+        note: match.reason,
+        title,
+      })),
+    );
+  }
 
   if (data.length === 0) {
     console.warn(
@@ -234,7 +357,11 @@ export async function getEpisodeReleases({
     );
     console.table(
       data.map((release) => ({
-        reasons: getRejectionReasons(release.title || "").join(", "),
+        reasons: getRejectionReasons(
+          release.title || "",
+          classifyReleaseEpisodeTitle(release.title, expectedEpisode),
+          classifyReleaseSeriesTitle(release.title, expectedEpisode),
+        ).join(", "),
         title: release.title || "Untitled release",
       })),
     );

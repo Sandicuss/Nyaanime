@@ -1,4 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  createSubtitleAlignmentCoordinator,
+  getSubtitleSegmentStart,
+} from "./subtitleAlignment.js";
 
 function formatBytes(bytes) {
   const number = Number(bytes);
@@ -58,10 +62,14 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
   const backgroundSubtitleRequestRef = useRef(false);
   const seekInProgressRef = useRef(false);
   const resumeAfterSeekRef = useRef(false);
-  const requestEmbeddedSubtitleSegmentRef = useRef(null);
+  const beginEmbeddedSubtitleAlignmentRef = useRef(null);
+  const completeEmbeddedSubtitleAlignmentRef = useRef(null);
   const autoplayPendingRef = useRef(true);
   const subtitleSelectionTouchedRef = useRef(false);
   const watchPreparationRef = useRef(null);
+  const [subtitleAlignmentCoordinator] = useState(
+    createSubtitleAlignmentCoordinator,
+  );
 
   const [preparing, setPreparing] = useState(true);
   const [error, setError] = useState(null);
@@ -344,68 +352,57 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
 
   async function requestEmbeddedSubtitleSegment(
     timeSeconds,
-    { blockPlayback = false, priority = "foreground" } = {},
+    { priority = "foreground" } = {},
   ) {
-      if (
-        !watchSession?.sessionId ||
-        selectedSubtitle?.source !== "embedded"
-      ) {
-        return false;
-      }
+    if (
+      !watchSession?.sessionId ||
+      selectedSubtitle?.source !== "embedded"
+    ) {
+      return { ready: false, stale: true };
+    }
 
-      const segmentDuration = watchSession.subtitleSegmentDuration ?? 20;
-      const segmentStart =
-        Math.floor(Math.max(0, timeSeconds) / segmentDuration) *
-        segmentDuration;
-      const segmentKey = `${selectedSubtitle.id}:${segmentStart}`;
-      const generation = subtitleGenerationRef.current;
+    const segmentDuration = watchSession.subtitleSegmentDuration ?? 20;
+    const segmentStart = getSubtitleSegmentStart(
+      timeSeconds,
+      segmentDuration,
+    );
+    const segmentKey = `${selectedSubtitle.id}:${segmentStart}`;
+    const generation = subtitleGenerationRef.current;
 
-      if (loadedSubtitleSegmentsRef.current.has(segmentKey)) {
-        if (blockPlayback) {
-          setSubtitleTrackReady(true);
-          setSubtitleBuffering(false);
-          setVideoSourceStarted(true);
-        }
+    if (loadedSubtitleSegmentsRef.current.has(segmentKey)) {
+      return { ready: true };
+    }
 
-        return true;
-      }
+    const existingRequest = subtitleRequestsRef.current.get(segmentKey);
 
-      const existingRequest = subtitleRequestsRef.current.get(segmentKey);
+    if (
+      existingRequest &&
+      (priority === "background" || existingRequest.priority === "foreground")
+    ) {
+      return existingRequest.promise;
+    }
 
-      if (existingRequest && (priority === "background" || !blockPlayback)) {
-        return existingRequest.promise;
-      }
+    let requestPromise;
 
-      if (blockPlayback) {
-        setSubtitleTrackReady(false);
-        setSubtitleBuffering(true);
-      }
-
-      const requestPromise = window.myAPI.getWatchSubtitleSegment(
-        watchSession.sessionId,
-        selectedSubtitle.index,
-        segmentStart,
-        priority,
-      );
-
-      subtitleRequestsRef.current.set(segmentKey, {
-        priority,
-        promise: requestPromise,
-      });
-
+    requestPromise = (async () => {
       try {
-        const segment = await requestPromise;
+        const segment = await window.myAPI.getWatchSubtitleSegment(
+          watchSession.sessionId,
+          selectedSubtitle.index,
+          segmentStart,
+          priority,
+        );
 
         if (generation !== subtitleGenerationRef.current) {
-          return false;
+          return { ready: false, stale: true };
         }
 
         if (segment.error) {
-          if (segment.canceled) {
-            return false;
-          }
-
-          throw new Error(segment.error);
+          return {
+            canceled: Boolean(segment.canceled),
+            error: segment.canceled ? null : segment.error,
+            ready: false,
+          };
         }
 
         addEmbeddedSubtitleCues(segment.cues ?? [], generation);
@@ -413,49 +410,133 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
           `${selectedSubtitle.id}:${segment.segmentStart}`,
         );
 
-        if (blockPlayback) {
-          setSubtitleTrackReady(true);
-          setVideoSourceStarted(true);
-        }
-
-        return true;
+        return { ready: true };
       } catch (requestError) {
-        if (priority === "foreground") {
-          setEmbeddedSubtitleError(
-            requestError.message || "Could not prepare subtitles here.",
-          );
-        }
-
-        return false;
+        return {
+          error: requestError.message || "Could not prepare subtitles here.",
+          ready: false,
+        };
       } finally {
         const currentRequest = subtitleRequestsRef.current.get(segmentKey);
 
         if (currentRequest?.promise === requestPromise) {
           subtitleRequestsRef.current.delete(segmentKey);
         }
-
-        if (
-          blockPlayback &&
-          generation === subtitleGenerationRef.current
-        ) {
-          setSubtitleBuffering(false);
-        }
       }
+    })();
+
+    subtitleRequestsRef.current.set(segmentKey, {
+      priority,
+      promise: requestPromise,
+    });
+
+    return requestPromise;
+  }
+
+  function beginEmbeddedSubtitleAlignment(
+    timeSeconds,
+    { shouldResume = false } = {},
+  ) {
+    const video = videoRef.current;
+    const segmentDuration = watchSession?.subtitleSegmentDuration ?? 20;
+    const alignment = subtitleAlignmentCoordinator.begin({
+      generation: subtitleGenerationRef.current,
+      segmentStart: getSubtitleSegmentStart(timeSeconds, segmentDuration),
+      shouldResume,
+    });
+
+    video?.pause();
+    setEmbeddedSubtitleError(null);
+    setSubtitleTrackReady(false);
+    setSubtitleBuffering(true);
+
+    if (watchSession?.sessionId) {
+      window.myAPI.cancelWatchSubtitlePrefetch(watchSession.sessionId);
+    }
+
+    return alignment;
+  }
+
+  async function completeEmbeddedSubtitleAlignment(alignment, timeSeconds) {
+    const result = await requestEmbeddedSubtitleSegment(timeSeconds, {
+      priority: "foreground",
+    });
+    const video = videoRef.current;
+    const segmentDuration = watchSession?.subtitleSegmentDuration ?? 20;
+    const currentSegmentStart = getSubtitleSegmentStart(
+      video?.currentTime ?? timeSeconds,
+      segmentDuration,
+    );
+    const completionStatus = subtitleAlignmentCoordinator.finish(alignment, {
+      generation: subtitleGenerationRef.current,
+      seeking: Boolean(video?.seeking),
+      segmentStart: currentSegmentStart,
+    });
+
+    if (completionStatus === "retargeted" && video && !video.seeking) {
+      const replacementAlignment = beginEmbeddedSubtitleAlignment(
+        video.currentTime,
+        { shouldResume: alignment.shouldResume },
+      );
+
+      return completeEmbeddedSubtitleAlignment(
+        replacementAlignment,
+        video.currentTime,
+      );
+    }
+
+    if (completionStatus !== "current") {
+      return false;
+    }
+
+    seekInProgressRef.current = false;
+    resumeAfterSeekRef.current = false;
+    setSubtitleBuffering(false);
+
+    if (!result.ready) {
+      setSubtitleTrackReady(false);
+      setVideoSourceStarted(true);
+      setPlayerState("ready");
+
+      if (result.error) {
+        setEmbeddedSubtitleError(result.error);
+      }
+
+      return false;
+    }
+
+    setEmbeddedSubtitleError(null);
+    setPlayerState("ready");
+    setSubtitleTrackReady(true);
+    setVideoSourceStarted(true);
+
+    if (alignment.shouldResume && video) {
+      video.play().catch(() => {
+        setPlayerState("ready");
+      });
+    }
+
+    return true;
   }
 
   useEffect(() => {
-    requestEmbeddedSubtitleSegmentRef.current =
-      requestEmbeddedSubtitleSegment;
+    beginEmbeddedSubtitleAlignmentRef.current =
+      beginEmbeddedSubtitleAlignment;
+    completeEmbeddedSubtitleAlignmentRef.current =
+      completeEmbeddedSubtitleAlignment;
   });
 
   useEffect(() => {
     const video = videoRef.current;
 
+    subtitleAlignmentCoordinator.invalidate();
     subtitleGenerationRef.current += 1;
     loadedSubtitleCuesRef.current.clear();
     loadedSubtitleSegmentsRef.current.clear();
     subtitleRequestsRef.current.clear();
     backgroundSubtitleRequestRef.current = false;
+    seekInProgressRef.current = false;
+    resumeAfterSeekRef.current = false;
 
     if (embeddedTextTrackRef.current) {
       embeddedTextTrackRef.current.mode = "disabled";
@@ -478,24 +559,36 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
 
     textTrack.mode = "showing";
     embeddedTextTrackRef.current = textTrack;
-    requestEmbeddedSubtitleSegmentRef.current(video.currentTime, {
-      blockPlayback: true,
-      priority: "foreground",
-    });
+    const alignment = beginEmbeddedSubtitleAlignmentRef.current(
+      video.currentTime,
+      {
+        shouldResume: !video.paused,
+      },
+    );
+    completeEmbeddedSubtitleAlignmentRef.current(
+      alignment,
+      video.currentTime,
+    );
 
     return () => {
       textTrack.mode = "disabled";
+      subtitleAlignmentCoordinator.invalidate();
     };
   }, [
     selectedSubtitle,
     subtitlePosition,
+    subtitleAlignmentCoordinator,
     watchSession?.streamUrl,
   ]);
 
   function handleTimeUpdate() {
     const video = videoRef.current;
 
-    if (!video || selectedSubtitle?.source !== "embedded") {
+    if (
+      !video ||
+      selectedSubtitle?.source !== "embedded" ||
+      subtitleAlignmentCoordinator.isBlocking()
+    ) {
       return;
     }
 
@@ -506,7 +599,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
 
     if (video.currentTime - currentSegmentStart >= segmentDuration / 2) {
       requestEmbeddedSubtitleSegment(currentSegmentStart + segmentDuration, {
-        priority: "foreground",
+        priority: "background",
       });
     }
 
@@ -566,10 +659,9 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       seekInProgressRef.current = true;
     }
 
-    video.pause();
-    setSubtitleTrackReady(false);
-    setSubtitleBuffering(true);
-    window.myAPI.cancelWatchSubtitlePrefetch(watchSession.sessionId);
+    beginEmbeddedSubtitleAlignment(video.currentTime, {
+      shouldResume: resumeAfterSeekRef.current,
+    });
   }
 
   async function handleSeeked() {
@@ -579,23 +671,33 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       return;
     }
 
-    const shouldResume = resumeAfterSeekRef.current;
-    const segmentReady = await requestEmbeddedSubtitleSegment(
+    const segmentDuration = watchSession?.subtitleSegmentDuration ?? 20;
+    const segmentStart = getSubtitleSegmentStart(
       video.currentTime,
-      {
-        blockPlayback: true,
-        priority: "foreground",
-      },
+      segmentDuration,
     );
+    let alignment = subtitleAlignmentCoordinator.getActive();
 
-    seekInProgressRef.current = false;
-    resumeAfterSeekRef.current = false;
-
-    if (segmentReady && shouldResume) {
-      video.play().catch(() => {
-        setPlayerState("ready");
+    if (
+      !alignment ||
+      alignment.generation !== subtitleGenerationRef.current ||
+      alignment.segmentStart !== segmentStart
+    ) {
+      alignment = beginEmbeddedSubtitleAlignment(video.currentTime, {
+        shouldResume: resumeAfterSeekRef.current,
       });
     }
+
+    await completeEmbeddedSubtitleAlignment(alignment, video.currentTime);
+  }
+
+  function handlePlaybackStarted(event) {
+    if (subtitleAlignmentCoordinator.isBlocking()) {
+      event.currentTarget.pause();
+      return;
+    }
+
+    setPlayerState("ready");
   }
 
   useEffect(() => {
@@ -605,6 +707,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       !video ||
       !playbackUnlocked ||
       (selectedSubtitle && !subtitleTrackReady) ||
+      subtitleAlignmentCoordinator.isBlocking() ||
       !autoplayPendingRef.current
     ) {
       return;
@@ -617,6 +720,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
   }, [
     playbackUnlocked,
     selectedSubtitle,
+    subtitleAlignmentCoordinator,
     subtitleTrackReady,
     watchSession?.streamUrl,
   ]);
@@ -696,7 +800,8 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
               setPlayerState("error");
             }}
             onLoadStart={() => setPlayerState("loading")}
-            onPlaying={() => setPlayerState("ready")}
+            onPlay={handlePlaybackStarted}
+            onPlaying={handlePlaybackStarted}
             onSeeked={handleSeeked}
             onSeeking={handleSeeking}
             onTimeUpdate={handleTimeUpdate}
@@ -838,7 +943,10 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
               );
 
               subtitleSelectionTouchedRef.current = true;
+              subtitleAlignmentCoordinator.invalidate();
+              setEmbeddedSubtitleError(null);
               setSelectedSubtitleId(event.target.value);
+              setSubtitleBuffering(false);
               setSubtitleTrackReady(event.target.value === "");
 
               if (!nextSubtitle || nextSubtitle.source !== "embedded") {

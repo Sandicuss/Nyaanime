@@ -1,18 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-
-function formatBytes(bytes) {
-  const number = Number(bytes);
-
-  if (!Number.isFinite(number) || number <= 0) {
-    return "Unknown size";
-  }
-
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const unitIndex = Math.floor(Math.log(number) / Math.log(1024));
-  const size = number / 1024 ** unitIndex;
-
-  return `${size.toFixed(1)} ${units[unitIndex]}`;
-}
+import {
+  canCancelDownload,
+  canControlDownload,
+  clampProgress,
+  formatBytes,
+  formatPercent,
+  formatSpeed,
+  getDownloadEtaLabel,
+  getDownloadLocationLabel,
+  getDownloadMessage,
+  getDownloadStatusLabel,
+  isDownloadActive,
+} from "./downloads.js";
+import DownloadSpeedLimit from "./DownloadSpeedLimit.jsx";
 
 function getEpisodeTitle(episode) {
   const title = episode?.title?.en || episode?.nameTvdb || "Untitled";
@@ -22,14 +22,6 @@ function getEpisodeTitle(episode) {
     : `${episode?.type ?? "Entry"} ${episodeNumber}`;
 
   return `${title} - ${entryLabel}`;
-}
-
-function formatSpeed(bytesPerSecond) {
-  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) {
-    return "0 B/s";
-  }
-
-  return `${formatBytes(bytesPerSecond)}/s`;
 }
 
 function getFilePath(file) {
@@ -65,17 +57,25 @@ function getEpisodeMatchScore(file, episode) {
 
 function TorrentDetails({
   anime,
+  downloadActionLoading,
+  downloadProgress,
+  downloadSpeedLimitBytesPerSecond,
+  downloadSpeedLimitError,
   episode,
   release,
   selectedFileIndex,
   onBack,
+  onCancelDownload,
   onFileSelectionChange,
+  onPauseDownload,
+  onResumeDownload,
+  onStartDownload,
+  onSpeedLimitChange,
   onWatch,
 }) {
   const [statusMessage, setStatusMessage] = useState("");
   const [downloadLoading, setDownloadLoading] = useState(false);
   const [downloadFolderPath, setDownloadFolderPath] = useState("");
-  const [downloadProgress, setDownloadProgress] = useState(null);
   const [torrentMetadata, setTorrentMetadata] = useState(null);
   const [metadataLoading, setMetadataLoading] = useState(false);
   const [metadataError, setMetadataError] = useState(null);
@@ -99,6 +99,23 @@ function TorrentDetails({
     (file) => file.index === selectedFileIndex,
   );
   const fileSelectionReady = !isBatchRelease || Boolean(selectedVideoFile);
+  const downloadStatus = downloadProgress?.status ?? "";
+  const downloadIsActive = isDownloadActive(downloadStatus);
+  const downloadCanControl = canControlDownload(downloadStatus);
+  const downloadCanCancel = canCancelDownload(downloadStatus);
+  const downloadIsPaused = downloadStatus === "paused";
+  const downloadIsComplete = downloadStatus === "complete";
+  const downloadDestinationPath =
+    downloadFolderPath || downloadProgress?.destinationFolderPath || "";
+  const displayedStatusMessage =
+    getDownloadMessage(downloadProgress) || statusMessage;
+  const downloadProgressValue = clampProgress(downloadProgress?.progress);
+  const downloadPanelClassName = [
+    "download-progress-panel",
+    downloadStatus ? `download-status-${downloadStatus}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   useEffect(() => {
     selectedFileIndexRef.current = selectedFileIndex;
@@ -179,22 +196,6 @@ function TorrentDetails({
     release.magnet_uri,
   ]);
 
-  useEffect(() => {
-    if (!window.myAPI?.onDownloadProgress) {
-      return undefined;
-    }
-
-    return window.myAPI.onDownloadProgress((progress) => {
-      setDownloadProgress(progress);
-
-      if (progress.status === "complete") {
-        setStatusMessage("Download complete. Seeding has stopped.");
-      } else if (progress.status === "error") {
-        setStatusMessage("The download stopped because of an error.");
-      }
-    });
-  }, []);
-
   function handleWatch() {
     onWatch(selectedFileIndex);
   }
@@ -211,12 +212,12 @@ function TorrentDetails({
       }
 
       setDownloadFolderPath(downloadFolder.filePaths[0]);
-      setDownloadProgress(null);
       setStatusMessage("Starting download...");
-      const response = await window.myAPI.startDownload(
+      const response = await onStartDownload(
         release.magnet_uri,
         downloadFolder.filePaths[0],
         isBatchRelease ? selectedFileIndex : null,
+        release.torrent_url,
       );
       if (response?.error) {
         setStatusMessage(response.error);
@@ -352,7 +353,7 @@ function TorrentDetails({
             <button
               type="button"
               className="secondary-button"
-              disabled={downloadLoading || !fileSelectionReady}
+              disabled={downloadLoading || downloadIsActive || !fileSelectionReady}
               onClick={handleDownload}
             >
               {downloadLoading
@@ -363,23 +364,27 @@ function TorrentDetails({
             </button>
           </div>
 
-          {statusMessage && <p className="status-message">{statusMessage}</p>}
+          <DownloadSpeedLimit
+            bytesPerSecond={downloadSpeedLimitBytesPerSecond}
+            error={downloadSpeedLimitError}
+            onChange={onSpeedLimitChange}
+          />
+
+          {displayedStatusMessage && (
+            <p className="status-message">{displayedStatusMessage}</p>
+          )}
 
           {downloadProgress && (
-            <section className="download-progress-panel" aria-live="polite">
+            <section className={downloadPanelClassName} aria-live="polite">
               <div className="download-progress-heading">
                 <div>
-                  <span>
-                    {downloadProgress.status === "complete"
-                      ? "Complete"
-                      : "Downloading"}
-                  </span>
+                  <span>{getDownloadStatusLabel(downloadProgress.status)}</span>
                   <strong>{downloadProgress.name || release.title}</strong>
                 </div>
-                <b>{(downloadProgress.progress * 100).toFixed(1)}%</b>
+                <b>{formatPercent(downloadProgress.progress)}</b>
               </div>
 
-              <progress max="1" value={downloadProgress.progress} />
+              <progress max="1" value={downloadProgressValue} />
 
               <dl className="download-stats">
                 <div>
@@ -395,11 +400,7 @@ function TorrentDetails({
                 </div>
                 <div>
                   <dt>ETA</dt>
-                  <dd>
-                    {downloadProgress.status === "complete"
-                      ? "Finished"
-                      : downloadProgress.eta}
-                  </dd>
+                  <dd>{getDownloadEtaLabel(downloadProgress)}</dd>
                 </div>
                 <div>
                   <dt>Peers</dt>
@@ -407,8 +408,64 @@ function TorrentDetails({
                 </div>
               </dl>
 
-              {downloadFolderPath && (
-                <p className="download-location">Saving to {downloadFolderPath}</p>
+              {downloadProgress.message && (
+                <p className="download-progress-message">
+                  {downloadProgress.message}
+                </p>
+              )}
+
+              {downloadDestinationPath && (
+                <p className="download-location">
+                  {getDownloadLocationLabel(
+                    downloadStatus,
+                    downloadProgress.staged,
+                  )}{" "}
+                  {downloadDestinationPath}
+                </p>
+              )}
+
+              {downloadCanCancel && (
+                <div className="download-panel-actions">
+                  {downloadCanControl && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={Boolean(downloadActionLoading)}
+                      onClick={
+                        downloadIsPaused
+                          ? () => onResumeDownload(downloadProgress.infoHash)
+                          : () => onPauseDownload(downloadProgress.infoHash)
+                      }
+                    >
+                      {downloadActionLoading === "pause"
+                        ? "Pausing..."
+                        : downloadActionLoading === "resume"
+                          ? "Resuming..."
+                          : downloadIsPaused
+                            ? "Resume"
+                            : "Pause"}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="danger-button"
+                    disabled={Boolean(downloadActionLoading)}
+                    onClick={() => onCancelDownload(downloadProgress.infoHash)}
+                  >
+                    {downloadActionLoading === "cancel" ? "Canceling..." : "Cancel"}
+                  </button>
+                </div>
+              )}
+
+              {downloadIsComplete && (
+                <div className="download-complete-banner">
+                  <span className="download-complete-mark" aria-hidden="true" />
+                  <div>
+                    <strong>Download complete</strong>
+                    <span>The file is ready in the selected folder.</span>
+                  </div>
+                </div>
               )}
             </section>
           )}

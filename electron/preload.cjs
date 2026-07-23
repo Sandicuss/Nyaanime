@@ -6,8 +6,21 @@ contextBridge.exposeInMainWorld('myAPI', {
   fetchData: (payload) => ipcRenderer.invoke('request-system-data', payload),
   chooseDownloadFolder: () => ipcRenderer.invoke('choose-download-folder'),
   getReleaseLiveStats: (releases) => ipcRenderer.invoke('get-release-live-stats', releases),
-  startDownload: (magnet, folderPath, fileIndex) =>
-    ipcRenderer.invoke('start-download', magnet, folderPath, fileIndex),
+  startDownload: (magnet, folderPath, fileIndex, torrentUrl) =>
+    ipcRenderer.invoke(
+      'start-download',
+      magnet,
+      folderPath,
+      fileIndex,
+      torrentUrl,
+    ),
+  pauseDownload: (infoHash) => ipcRenderer.invoke('pause-download', infoHash),
+  resumeDownload: (infoHash) => ipcRenderer.invoke('resume-download', infoHash),
+  cancelDownload: (infoHash) => ipcRenderer.invoke('cancel-download', infoHash),
+  getDownloadSettings: () => ipcRenderer.invoke('get-download-settings'),
+  setDownloadSpeedLimit: (bytesPerSecond) =>
+    ipcRenderer.invoke('set-download-speed-limit', bytesPerSecond),
+  cleanupWatchSessions: () => ipcRenderer.invoke('cleanup-watch-sessions'),
   onDownloadProgress: (callback) => {
     const listener = (event, progress) => callback(progress);
 

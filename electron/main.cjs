@@ -20,12 +20,29 @@ const watchCleanupPromises = new Map();
 const downloadInfoHashes = new Set();
 const downloadFileIndexes = new Map();
 const torrentInspectionPromises = new Map();
+const torrentMetadataCache = new Map();
+const liveStatsCache = new Map();
+const liveStatsPromises = new Map();
+const liveStatsWaiters = [];
+const queuedDownloads = [];
 let watchSessionStartQueue = Promise.resolve();
+let activeDownloadJob = null;
+let activeLiveStatsRequests = 0;
+let downloadSpeedLimitBytesPerSecond = -1;
+let nextDownloadQueueOrder = 0;
 let isQuittingAfterCleanup = false;
+let nextWatchSessionSerial = 0;
 
 const SUBTITLE_SEGMENT_SECONDS = 10;
 const SUBTITLE_SEGMENT_OVERLAP_SECONDS = 1;
 const SUBTITLE_FAST_SEEK_PREROLL_SECONDS = 10;
+const SUBTITLE_EXTRACTION_TIMEOUT_MILLISECONDS = 45 * 1000;
+const LIVE_STATS_CACHE_MILLISECONDS = 2 * 60 * 1000;
+const LIVE_STATS_FAILURE_CACHE_MILLISECONDS = 5 * 1000;
+const METADATA_CACHE_MILLISECONDS = 10 * 60 * 1000;
+const MAX_CONCURRENT_LIVE_STATS_REQUESTS = 2;
+const TORRENT_METADATA_TIMEOUT_MILLISECONDS = 90 * 1000;
+const TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS = 15 * 1000;
 
 const ADDITIONAL_TRACKERS = [
   "udp://tracker.opentrackr.org:1337/announce",
@@ -100,6 +117,31 @@ function getMagnetInfo(magnet) {
   throw new Error("Magnet is missing a supported info hash");
 }
 
+function getMagnetDisplayName(magnet) {
+  try {
+    const params = new URLSearchParams(magnet.replace(/^magnet:\?/, ""));
+
+    return params.get("dn") || "Queued torrent";
+  } catch {
+    return "Queued torrent";
+  }
+}
+
+async function runWithLiveStatsSlot(task) {
+  if (activeLiveStatsRequests >= MAX_CONCURRENT_LIVE_STATS_REQUESTS) {
+    await new Promise((resolve) => liveStatsWaiters.push(resolve));
+  }
+
+  activeLiveStatsRequests += 1;
+
+  try {
+    return await task();
+  } finally {
+    activeLiveStatsRequests -= 1;
+    liveStatsWaiters.shift()?.();
+  }
+}
+
 function scrapeTracker(infoHash, announce) {
   return new Promise((resolve) => {
     let settled = false;
@@ -158,12 +200,22 @@ function getDownloadProgress(
   status = "downloading",
   selectedFile = null,
 ) {
+  const inactiveStatuses = new Set([
+    "canceled",
+    "complete",
+    "error",
+    "paused",
+    "saving",
+    "starting",
+  ]);
+
   return {
     downloaded: selectedFile?.downloaded ?? torrent.downloaded,
-    downloadSpeed: torrent.downloadSpeed,
+    downloadSpeed: inactiveStatuses.has(status) ? 0 : torrent.downloadSpeed,
     eta: formatEta(torrent.timeRemaining),
     infoHash: torrent.infoHash,
     name: selectedFile?.name ?? torrent.name,
+    paused: status === "paused" || Boolean(torrent.paused),
     peers: torrent.numPeers,
     progress: selectedFile?.progress ?? torrent.progress,
     seeders: getConnectedSeederCount(torrent),
@@ -178,73 +230,335 @@ function sendDownloadProgress(
   torrent,
   status = "downloading",
   selectedFile = null,
+  details = {},
 ) {
   if (webContents && !webContents.isDestroyed()) {
     webContents.send(
       "download-progress",
-      getDownloadProgress(torrent, status, selectedFile),
+      {
+        ...getDownloadProgress(torrent, status, selectedFile),
+        ...details,
+      },
     );
   }
 }
 
-function startDownloadProgressLogs(torrent, webContents, selectedFile = null) {
+function sendDownloadStartupProgress(
+  webContents,
+  infoHash,
+  message,
+  details = {},
+) {
+  if (!webContents || webContents.isDestroyed()) {
+    return;
+  }
+
+  webContents.send("download-progress", {
+    downloaded: 0,
+    downloadSpeed: 0,
+    eta: "Preparing",
+    infoHash,
+    message,
+    name: details.name ?? "Preparing torrent",
+    paused: false,
+    peers: 0,
+    progress: 0,
+    seeders: 0,
+    status: "starting",
+    timeRemaining: null,
+    totalSize: 0,
+    ...details,
+  });
+}
+
+function sendQueuedDownloadProgress(job, details = {}) {
+  const queueIndex = queuedDownloads.indexOf(job);
+
+  sendDownloadStartupProgress(
+    job.webContents,
+    job.infoHash,
+    details.message ??
+      (queueIndex >= 0
+        ? `Waiting in queue (${queueIndex + 1})...`
+        : "Preparing download..."),
+    {
+      destinationFolderPath: job.folderPath,
+      eta: queueIndex >= 0 ? `Queue ${queueIndex + 1}` : "Preparing",
+      magnetUri: job.magnet,
+      name: job.name,
+      queueOrder: job.queueOrder,
+      queuePosition: queueIndex >= 0 ? queueIndex + 1 : 0,
+      status: queueIndex >= 0 ? "queued" : "starting",
+      ...details,
+    },
+  );
+}
+
+function refreshQueuedDownloadPositions() {
+  for (const job of queuedDownloads) {
+    sendQueuedDownloadProgress(job);
+  }
+}
+
+function finishActiveDownloadJob(infoHash) {
+  if (
+    activeDownloadJob &&
+    (!infoHash || activeDownloadJob.infoHash === infoHash.toLowerCase())
+  ) {
+    activeDownloadJob = null;
+  }
+
+  refreshQueuedDownloadPositions();
+  setTimeout(() => {
+    processDownloadQueue();
+  }, 0);
+}
+
+async function processDownloadQueue() {
+  if (activeDownloadJob || queuedDownloads.length === 0) {
+    return;
+  }
+
+  const job = queuedDownloads.shift();
+  activeDownloadJob = job;
+  refreshQueuedDownloadPositions();
+  sendQueuedDownloadProgress(job, {
+    message: "Preparing download...",
+    status: "starting",
+  });
+
+  try {
+    const response = await startQueuedDownload(job);
+
+    if (!response.ok) {
+      if (!job.cancelRequested) {
+        sendQueuedDownloadProgress(job, {
+          eta: "Stopped",
+          message: response.error || "Could not start the download.",
+          status: "error",
+        });
+      }
+
+      finishActiveDownloadJob(job.infoHash);
+    }
+  } catch (error) {
+    if (!job.cancelRequested) {
+      sendQueuedDownloadProgress(job, {
+        eta: "Stopped",
+        message: error.message || "Could not start the download.",
+        status: "error",
+      });
+    }
+
+    finishActiveDownloadJob(job.infoHash);
+  }
+}
+
+function clearDownloadTracking(infoHash) {
+  const monitor = downloadLogIntervals.get(infoHash);
+
+  if (monitor?.interval) {
+    clearInterval(monitor.interval);
+  }
+
+  downloadLogIntervals.delete(infoHash);
+  downloadInfoHashes.delete(infoHash);
+  downloadFileIndexes.delete(infoHash);
+}
+
+function selectDownloadContent(torrent, selectedFile) {
+  if (!torrent || torrent.destroyed) {
+    return;
+  }
+
+  if (selectedFile) {
+    selectedFile.select(10);
+  } else if (torrent.pieces?.length > 0) {
+    torrent.select(0, torrent.pieces.length - 1, 10);
+  }
+}
+
+function deselectDownloadContent(torrent, selectedFile) {
+  if (!torrent || torrent.destroyed) {
+    return;
+  }
+
+  if (selectedFile) {
+    selectedFile.deselect();
+  } else if (torrent.pieces?.length > 0) {
+    torrent.deselect(0, torrent.pieces.length - 1);
+  }
+}
+
+function kickstartDownload(torrent) {
+  if (!torrent || torrent.destroyed) {
+    return;
+  }
+
+  torrent.resume();
+  torrent.discovery?.tracker?.start?.();
+  torrent.discovery?.tracker?.update?.({ numwant: 80 });
+  torrent.discovery?._dhtAnnounce?.();
+}
+
+async function copyTorrentFileToFolder(torrent, file, folderPath, destinationName) {
+  const sourceRoot = path.resolve(torrent.path);
+  const sourcePath = path.resolve(torrent.path, file.path);
+  const sourceRelativePath = path.relative(sourceRoot, sourcePath);
+
+  if (
+    sourceRelativePath.startsWith("..") ||
+    path.isAbsolute(sourceRelativePath)
+  ) {
+    throw new Error("The torrent file path is invalid");
+  }
+
+  const destinationPath = path.join(folderPath, destinationName);
+
+  await fs.mkdir(path.dirname(destinationPath), { recursive: true });
+  await fs.copyFile(sourcePath, destinationPath);
+}
+
+async function copyCompletedDownload(torrent, selectedFile, folderPath) {
+  if (selectedFile) {
+    await copyTorrentFileToFolder(
+      torrent,
+      selectedFile,
+      folderPath,
+      path.basename(selectedFile.name),
+    );
+
+    return;
+  }
+
+  for (const file of torrent.files) {
+    await copyTorrentFileToFolder(torrent, file, folderPath, file.path);
+  }
+}
+
+async function removeTempFolder(folderPath) {
+  if (folderPath) {
+    await fs.rm(folderPath, { recursive: true, force: true });
+  }
+}
+
+function startDownloadProgressLogs(
+  torrent,
+  webContents,
+  selectedFile = null,
+  options = {},
+) {
   const key = torrent.infoHash || torrent.magnetURI;
 
   if (downloadLogIntervals.has(key)) {
     const monitor = downloadLogIntervals.get(key);
 
+    monitor.destinationFolderPath =
+      options.destinationFolderPath ?? monitor.destinationFolderPath;
+    monitor.magnetUri = options.magnetUri ?? monitor.magnetUri;
     monitor.webContents = webContents;
     monitor.selectedFile = selectedFile;
-    sendDownloadProgress(webContents, torrent, "downloading", selectedFile);
+    monitor.reportProgress();
     return;
   }
 
   const progressMonitor = {
+    copyOnComplete: options.copyOnComplete ?? null,
+    destinationFolderPath: options.destinationFolderPath ?? "",
     interval: null,
+    magnetUri: options.magnetUri ?? torrent.magnetURI,
+    message: options.message ?? "",
+    queueOrder: options.queueOrder ?? null,
     selectedFile,
+    settled: false,
+    status: "downloading",
+    tempFolderPath: options.tempFolderPath ?? "",
+    torrent,
     webContents,
   };
 
-  const reportProgress = (status = "downloading") => {
+  progressMonitor.reportProgress = (
+    status = progressMonitor.status,
+    details = {},
+  ) => {
     const activeFile = progressMonitor.selectedFile;
     const progress = activeFile?.progress ?? torrent.progress;
 
-    console.log(
-      `Progress: ${(progress * 100).toFixed(2)}% | ETA: ${formatEta(torrent.timeRemaining)} | Seeders: ${getConnectedSeederCount(torrent)}`,
-    );
+    progressMonitor.status = status;
+    progressMonitor.message = details.message ?? progressMonitor.message;
+
+    if (status === "downloading") {
+      console.log(
+        `Progress: ${(progress * 100).toFixed(2)}% | ETA: ${formatEta(torrent.timeRemaining)} | Seeders: ${getConnectedSeederCount(torrent)}`,
+      );
+    }
+
     sendDownloadProgress(
       progressMonitor.webContents,
       torrent,
       status,
       activeFile,
+      {
+        destinationFolderPath: progressMonitor.destinationFolderPath,
+        magnetUri: progressMonitor.magnetUri,
+        message: progressMonitor.message,
+        queueOrder: progressMonitor.queueOrder,
+        queuePosition: 0,
+        staged: Boolean(progressMonitor.copyOnComplete),
+        ...details,
+      },
     );
   };
 
-  const stopLogs = () => {
-    const monitor = downloadLogIntervals.get(key);
-
-    if (monitor) {
-      clearInterval(monitor.interval);
-      downloadLogIntervals.delete(key);
-    }
-  };
-
   const finishDownload = async () => {
-    reportProgress("complete");
-    stopLogs();
-    downloadInfoHashes.delete(torrent.infoHash);
-    downloadFileIndexes.delete(torrent.infoHash);
+    if (progressMonitor.status === "canceled" || progressMonitor.settled) {
+      return;
+    }
+
+    progressMonitor.settled = true;
 
     try {
-      await destroyTorrent(torrent, false);
+      if (progressMonitor.copyOnComplete) {
+        progressMonitor.reportProgress("saving", {
+          message: "Copying the finished file to your selected folder...",
+        });
+        await copyCompletedDownload(
+          torrent,
+          selectedFile,
+          progressMonitor.copyOnComplete.folderPath,
+        );
+      }
+
+      progressMonitor.reportProgress("complete", {
+        message: "Download complete. Seeding has stopped.",
+      });
     } catch (error) {
-      console.error("Could not stop completed torrent:", error);
+      progressMonitor.reportProgress("error", {
+        message: error.message || "Could not finish this download.",
+      });
+      console.error("Could not finish completed download:", error);
+    } finally {
+      clearDownloadTracking(torrent.infoHash);
+      const cleanupResults = await Promise.allSettled([
+        destroyTorrent(torrent, Boolean(progressMonitor.copyOnComplete)),
+        removeTempFolder(progressMonitor.tempFolderPath),
+      ]);
+
+      for (const result of cleanupResults) {
+        if (result.status === "rejected") {
+          console.error("Could not clean up completed download:", result.reason);
+        }
+      }
+
+      finishActiveDownloadJob(torrent.infoHash);
     }
   };
 
-  reportProgress();
+  progressMonitor.reportProgress();
 
-  progressMonitor.interval = setInterval(reportProgress, 1000);
+  progressMonitor.interval = setInterval(() => {
+    progressMonitor.reportProgress();
+  }, 1000);
   downloadLogIntervals.set(key, progressMonitor);
 
   if (selectedFile?.done || (!selectedFile && torrent.done)) {
@@ -254,10 +568,78 @@ function startDownloadProgressLogs(torrent, webContents, selectedFile = null) {
 
   (selectedFile ?? torrent).once("done", finishDownload);
   torrent.once("error", (error) => {
-    sendDownloadProgress(progressMonitor.webContents, torrent, "error");
+    if (progressMonitor.status === "canceled" || progressMonitor.settled) {
+      return;
+    }
+
+    progressMonitor.settled = true;
+    progressMonitor.reportProgress("error", {
+      message: "The download stopped because of an error.",
+    });
     console.error("Download error:", error);
-    stopLogs();
+    clearDownloadTracking(torrent.infoHash);
+    destroyTorrent(torrent, Boolean(progressMonitor.copyOnComplete))
+      .catch((destroyError) => {
+        console.error("Could not clean up failed download:", destroyError);
+      })
+      .finally(() => {
+        removeTempFolder(progressMonitor.tempFolderPath).finally(() => {
+          finishActiveDownloadJob(torrent.infoHash);
+        });
+      });
   });
+}
+
+function getActiveDownloadMonitor(infoHash) {
+  if (typeof infoHash !== "string" || !/^[a-f0-9]{40}$/i.test(infoHash)) {
+    return null;
+  }
+
+  return downloadLogIntervals.get(infoHash.toLowerCase()) ?? null;
+}
+
+async function cleanupAllDownloads() {
+  const monitors = Array.from(downloadLogIntervals.values());
+  const seenTorrents = new Set();
+
+  queuedDownloads.splice(0, queuedDownloads.length);
+
+  if (activeDownloadJob) {
+    activeDownloadJob.cancelRequested = true;
+  }
+
+  downloadLogIntervals.clear();
+  downloadInfoHashes.clear();
+  downloadFileIndexes.clear();
+
+  await Promise.allSettled(
+    monitors.map(async (monitor) => {
+      if (monitor.interval) {
+        clearInterval(monitor.interval);
+      }
+
+      if (!monitor.torrent || seenTorrents.has(monitor.torrent)) {
+        return;
+      }
+
+      seenTorrents.add(monitor.torrent);
+      await destroyTorrent(monitor.torrent, Boolean(monitor.copyOnComplete));
+      await removeTempFolder(monitor.tempFolderPath);
+    }),
+  );
+
+  if (
+    activeDownloadJob?.torrent &&
+    !seenTorrents.has(activeDownloadJob.torrent)
+  ) {
+    await destroyTorrent(
+      activeDownloadJob.torrent,
+      Boolean(activeDownloadJob.tempFolderPath),
+    );
+    await removeTempFolder(activeDownloadJob.tempFolderPath);
+  }
+
+  activeDownloadJob = null;
 }
 
 async function getLiveReleaseStats(release) {
@@ -274,21 +656,69 @@ async function getLiveReleaseStats(release) {
 
   try {
     const { infoHash, announce } = getMagnetInfo(magnet);
-    const trackerResults = await Promise.all(
-      announce.map((tracker) => scrapeTracker(infoHash, tracker)),
-    );
-    const workingResults = trackerResults.filter(Boolean);
-    const bestResult = workingResults.sort(
-      (a, b) => (b.seeders ?? 0) - (a.seeders ?? 0),
-    )[0];
+    const cachedStats = liveStatsCache.get(infoHash);
 
-    return {
-      key,
-      ok: true,
-      infoHash,
-      liveSeeders: bestResult?.seeders ?? 0,
-      liveLeechers: bestResult?.leechers ?? 0,
-    };
+    if (cachedStats?.expiresAt > Date.now()) {
+      return { ...cachedStats.value, key };
+    }
+
+    let statsPromise = liveStatsPromises.get(infoHash);
+
+    if (!statsPromise) {
+      statsPromise = runWithLiveStatsSlot(async () => {
+        const trackerResults = await Promise.all(
+          announce.map((tracker) => scrapeTracker(infoHash, tracker)),
+        );
+        const workingResults = trackerResults.filter(Boolean);
+
+        if (workingResults.length === 0) {
+          const value = {
+            error: "Live trackers did not respond",
+            infoHash,
+            ok: false,
+          };
+
+          liveStatsCache.set(infoHash, {
+            expiresAt: Date.now() + LIVE_STATS_FAILURE_CACHE_MILLISECONDS,
+            value,
+          });
+
+          return value;
+        }
+
+        const bestResult = workingResults.sort(
+          (a, b) => (b.seeders ?? 0) - (a.seeders ?? 0),
+        )[0];
+        const value = {
+          infoHash,
+          liveLeechers: Math.max(
+            bestResult.leechers ?? 0,
+            release.leechers ?? 0,
+          ),
+          liveSeeders: Math.max(
+            bestResult.seeders ?? 0,
+            release.seeders ?? 0,
+          ),
+          ok: true,
+        };
+
+        liveStatsCache.set(infoHash, {
+          expiresAt: Date.now() + LIVE_STATS_CACHE_MILLISECONDS,
+          value,
+        });
+
+        return value;
+      });
+      liveStatsPromises.set(infoHash, statsPromise);
+    }
+
+    try {
+      return { ...(await statsPromise), key };
+    } finally {
+      if (liveStatsPromises.get(infoHash) === statsPromise) {
+        liveStatsPromises.delete(infoHash);
+      }
+    }
   } catch (error) {
     return {
       key,
@@ -339,17 +769,46 @@ function getTorrentMetadata(torrent) {
   };
 }
 
+function cacheTorrentMetadata(torrent) {
+  const metadata = getTorrentMetadata(torrent);
+
+  torrentMetadataCache.set(torrent.infoHash, {
+    expiresAt: Date.now() + METADATA_CACHE_MILLISECONDS,
+    torrentFile: torrent.torrentFile
+      ? Buffer.from(torrent.torrentFile)
+      : null,
+    value: metadata,
+  });
+
+  return metadata;
+}
+
 function waitForTorrentMetadata(torrent) {
   if (torrent.ready) {
     return Promise.resolve(getTorrentMetadata(torrent));
   }
 
   return new Promise((resolve, reject) => {
-    torrent.once("ready", () => {
+    const cleanup = () => {
+      clearTimeout(timeout);
+      torrent.removeListener("ready", handleReady);
+      torrent.removeListener("error", handleError);
+    };
+    const handleReady = () => {
+      cleanup();
       resolve(getTorrentMetadata(torrent));
-    });
+    };
+    const handleError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("Torrent metadata timed out. Try again in a moment."));
+    }, TORRENT_METADATA_TIMEOUT_MILLISECONDS);
 
-    torrent.once("error", reject);
+    torrent.once("ready", handleReady);
+    torrent.once("error", handleError);
   });
 }
 
@@ -359,11 +818,26 @@ function waitForTorrentReady(torrent) {
   }
 
   return new Promise((resolve, reject) => {
-    torrent.once("ready", () => {
+    const cleanup = () => {
+      clearTimeout(timeout);
+      torrent.removeListener("ready", handleReady);
+      torrent.removeListener("error", handleError);
+    };
+    const handleReady = () => {
+      cleanup();
       resolve(torrent);
-    });
+    };
+    const handleError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("Torrent metadata timed out. Try again in a moment."));
+    }, TORRENT_METADATA_TIMEOUT_MILLISECONDS);
 
-    torrent.once("error", reject);
+    torrent.once("ready", handleReady);
+    torrent.once("error", handleError);
   });
 }
 
@@ -585,13 +1059,14 @@ async function inspectMediaStreams(inputUrl) {
   return JSON.parse(stdout);
 }
 
-function runFfmpegCapture(args, session, priority) {
+function runFfmpegCapture(args, session, priority, cacheKey) {
   return new Promise((resolve, reject) => {
     const ffmpegProcess = spawn(ffmpegPath, args, {
       windowsHide: true,
     });
     const processTask = {
       canceled: false,
+      cacheKey,
       priority,
       process: ffmpegProcess,
     };
@@ -600,6 +1075,22 @@ function runFfmpegCapture(args, session, priority) {
     let settled = false;
 
     session.subtitleProcesses.add(processTask);
+    const timeoutId = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      session.subtitleProcesses.delete(processTask);
+      ffmpegProcess.kill();
+
+      const timeoutError = new Error(
+        "Subtitle preparation took too long. Seek again to retry.",
+      );
+
+      timeoutError.code = "SUBTITLE_EXTRACTION_TIMEOUT";
+      reject(timeoutError);
+    }, SUBTITLE_EXTRACTION_TIMEOUT_MILLISECONDS);
 
     ffmpegProcess.stdout.on("data", (chunk) => {
       stdoutChunks.push(Buffer.from(chunk));
@@ -616,6 +1107,7 @@ function runFfmpegCapture(args, session, priority) {
     ffmpegProcess.on("error", (error) => {
       if (!settled) {
         settled = true;
+        clearTimeout(timeoutId);
         session.subtitleProcesses.delete(processTask);
         reject(error);
       }
@@ -627,6 +1119,7 @@ function runFfmpegCapture(args, session, priority) {
       }
 
       settled = true;
+      clearTimeout(timeoutId);
       session.subtitleProcesses.delete(processTask);
 
       if (processTask.canceled) {
@@ -707,6 +1200,15 @@ function cancelBackgroundSubtitleProcesses(session) {
   }
 }
 
+function cancelObsoleteSubtitleProcesses(session, activeCacheKey) {
+  for (const processTask of session.subtitleProcesses) {
+    if (processTask.cacheKey !== activeCacheKey) {
+      processTask.canceled = true;
+      processTask.process.kill();
+    }
+  }
+}
+
 async function extractEmbeddedSubtitleSegment(
   session,
   subtitleIndex,
@@ -749,8 +1251,10 @@ async function extractEmbeddedSubtitleSegment(
     } catch {
       // The foreground request below replaces the canceled background request.
     }
-  } else if (priority === "foreground") {
-    cancelBackgroundSubtitleProcesses(session);
+  }
+
+  if (priority === "foreground") {
+    cancelObsoleteSubtitleProcesses(session, cacheKey);
   }
 
   const extractionStart = Math.max(
@@ -789,6 +1293,7 @@ async function extractEmbeddedSubtitleSegment(
       ],
       session,
       priority,
+      cacheKey,
     );
     const extractionEnd =
       segmentEnd + SUBTITLE_SEGMENT_OVERLAP_SECONDS;
@@ -984,6 +1489,40 @@ function startWatchFileProgress(session) {
   }, 1000);
 }
 
+function createWatchSessionId(infoHash, fileIndex) {
+  nextWatchSessionSerial += 1;
+
+  return `watch-${infoHash}-${fileIndex}-${nextWatchSessionSerial}`;
+}
+
+function retainWatchSession(session, webContents) {
+  session.consumerCount = (session.consumerCount ?? 0) + 1;
+  session.webContents = webContents;
+  sendWatchFileProgress(session);
+}
+
+async function releaseWatchSession(sessionId) {
+  const session = watchSessions.get(sessionId);
+
+  if (!session) {
+    return { ok: true };
+  }
+
+  session.consumerCount = Math.max(0, (session.consumerCount ?? 1) - 1);
+
+  if (session.consumerCount > 0) {
+    return {
+      activeConsumers: session.consumerCount,
+      ok: true,
+    };
+  }
+
+  return {
+    retained: true,
+    ok: true,
+  };
+}
+
 async function cleanupWatchSession(sessionId) {
   const session = watchSessions.get(sessionId);
 
@@ -1018,7 +1557,7 @@ async function cleanupWatchSession(sessionId) {
     }
 
     if (session.tempFolderPath) {
-      await fs.rm(session.tempFolderPath, { recursive: true, force: true });
+      await removeTempFolder(session.tempFolderPath);
     }
 
     return { ok: true };
@@ -1035,6 +1574,29 @@ async function cleanupWatchSession(sessionId) {
       watchCleanupPromises.delete(infoHash);
     }
   }
+}
+
+async function promoteWatchSessionToDownload(session, webContents) {
+  watchSessions.delete(session.sessionId);
+  clearInterval(session.watchProgressInterval);
+
+  for (const processTask of session.subtitleProcesses) {
+    processTask.canceled = true;
+    processTask.process.kill();
+  }
+
+  await Promise.allSettled(
+    Array.from(session.subtitleSegmentPromises.values()).map(
+      (request) => request.promise,
+    ),
+  );
+  await closeServer(session.server);
+
+  session.consumerCount = 0;
+  session.server = null;
+  session.webContents = webContents;
+
+  return session;
 }
 
 async function cleanupAllWatchSessions() {
@@ -1274,156 +1836,176 @@ ipcMain.handle("start-watch-session", async (event, magnet, fileIndex) => {
   await previousStart;
 
   try {
+    const pendingCleanup = watchCleanupPromises.get(infoHash);
 
-  const existingSession = Array.from(watchSessions.values()).find(
-    (session) =>
-      session.torrent?.infoHash === infoHash &&
-      (requestedFileIndex === null || session.fileIndex === requestedFileIndex),
-  );
-
-  if (existingSession) {
-    return getWatchSessionResponse(existingSession);
-  }
-
-  const tempFolderPath = path.join(
-    os.tmpdir(),
-    "nyaanime-watch",
-    `watch-${infoHash}`,
-  );
-
-  await fs.mkdir(tempFolderPath, { recursive: true });
-
-  const existingTorrent = await torrentClient.get(magnet);
-  let torrent = existingTorrent;
-  let ownsTorrent = false;
-
-  if (torrent && !downloadInfoHashes.has(torrent.infoHash || infoHash)) {
-    await destroyTorrent(torrent, false);
-    torrent = null;
-  }
-
-  if (!torrent) {
-    torrent = await new Promise((resolve) => {
-      torrentClient.add(
-        magnet,
-        {
-          announce: ADDITIONAL_TRACKERS,
-          deselect: true,
-          destroyStoreOnDestroy: true,
-          path: tempFolderPath,
-        },
-        resolve,
-      );
-    });
-    ownsTorrent = true;
-  }
-
-  await waitForTorrentReady(torrent);
-
-  const selectedFileIndex =
-    requestedFileIndex ??
-    torrent.files.findIndex((file) => isVideoFileName(file.name));
-  const selectedFile = torrent.files[selectedFileIndex];
-
-  if (!selectedFile) {
-    return { error: "Selected watch file was not found" };
-  }
-
-  const sessionId = `watch-${infoHash}-${selectedFileIndex}`;
-
-  const server = createWatchServer(sessionId, selectedFile, torrent);
-
-  await new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", resolve);
-  });
-
-  const address = server.address();
-  const origin = `http://127.0.0.1:${address.port}`;
-  const streamUrl = `${origin}/watch/${sessionId}`;
-  const videoFileCount = torrent.files.filter((file) =>
-    isVideoFileName(file.name),
-  ).length;
-  const subtitles = torrent.files
-    .map((file, index) => {
-      const format = getSubtitleFormat(file.name);
-
-      if (
-        !format ||
-        !isSubtitleAssociatedWithVideo(file, selectedFile, videoFileCount)
-      ) {
-        return null;
+    if (pendingCleanup) {
+      try {
+        await pendingCleanup;
+      } catch (error) {
+        return {
+          error: `Could not finish the previous watch session: ${error.message}`,
+        };
       }
+    }
 
-      const supported = isBrowserSubtitleFormat(format);
-      const language = getSubtitleLanguageFromName(file.name);
+    const existingSession = Array.from(watchSessions.values()).find(
+      (session) =>
+        session.torrent?.infoHash === infoHash &&
+        (requestedFileIndex === null ||
+          session.fileIndex === requestedFileIndex),
+    );
 
-      return {
-        default: false,
-        format,
-        forced: /\bforced\b/i.test(file.name),
-        id: `${sessionId}-subtitle-${index}`,
-        index,
-        label: file.name,
-        language,
-        name: file.name,
-        source: "external",
-        supported,
-        url: supported
-          ? `http://127.0.0.1:${address.port}/subtitle/${sessionId}/${index}`
-          : null,
-      };
-    })
-    .filter(Boolean);
+    if (existingSession) {
+      retainWatchSession(existingSession, event.sender);
 
-  const preferredSidecar = sortSubtitlesByPreference(subtitles).find(
-    (subtitle) => subtitle.supported,
-  );
-  const preferredSubtitleFile = preferredSidecar
-    ? torrent.files[preferredSidecar.index]
-    : null;
+      return getWatchSessionResponse(existingSession);
+    }
 
-  if (preferredSubtitleFile && !preferredSubtitleFile.done) {
-    preferredSubtitleFile.select(20);
-    preferredSubtitleFile.once("done", () => {
-      if (!torrent.destroyed) {
-        preferredSubtitleFile.deselect();
-      }
+    const tempFolderPath = path.join(
+      os.tmpdir(),
+      "nyaanime-watch",
+      `watch-${infoHash}`,
+    );
+
+    await fs.mkdir(tempFolderPath, { recursive: true });
+
+    const existingTorrent = await torrentClient.get(magnet);
+    let torrent = existingTorrent;
+    let ownsTorrent = false;
+
+    if (
+      torrent &&
+      !downloadInfoHashes.has(torrent.infoHash || infoHash) &&
+      activeDownloadJob?.infoHash !== infoHash
+    ) {
+      await destroyTorrent(torrent, false);
+      torrent = null;
+    }
+
+    if (!torrent) {
+      torrent = await new Promise((resolve) => {
+        torrentClient.add(
+          magnet,
+          {
+            announce: ADDITIONAL_TRACKERS,
+            deselect: true,
+            destroyStoreOnDestroy: true,
+            path: tempFolderPath,
+          },
+          resolve,
+        );
+      });
+      ownsTorrent = true;
+    }
+
+    await waitForTorrentReady(torrent);
+    cacheTorrentMetadata(torrent);
+
+    const selectedFileIndex =
+      requestedFileIndex ??
+      torrent.files.findIndex((file) => isVideoFileName(file.name));
+    const selectedFile = torrent.files[selectedFileIndex];
+
+    if (!selectedFile) {
+      return { error: "Selected watch file was not found" };
+    }
+
+    const sessionId = createWatchSessionId(infoHash, selectedFileIndex);
+
+    const server = createWatchServer(sessionId, selectedFile, torrent);
+
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
     });
-  }
 
-  const session = {
-    sessionId,
-    torrent,
-    fileIndex: selectedFileIndex,
-    fileName: selectedFile.name,
-    fileSize: selectedFile.length,
-    embeddedSubtitleStatus: "idle",
-    embeddedSubtitles: [],
-    mediaDuration: null,
-    origin,
-    ownsTorrent,
-    server,
-    selectedFile,
-    savePromise: null,
-    savedFilePath: null,
-    streamUrl,
-    subtitles,
-    subtitleProcesses: new Set(),
-    subtitleSegmentCache: new Map(),
-    subtitleSegmentPromises: new Map(),
-    tempFolderPath,
-    watchProgressInterval: null,
-    webContents: event.sender,
-  };
+    const address = server.address();
+    const origin = `http://127.0.0.1:${address.port}`;
+    const streamUrl = `${origin}/watch/${sessionId}`;
+    const videoFileCount = torrent.files.filter((file) =>
+      isVideoFileName(file.name),
+    ).length;
+    const subtitles = torrent.files
+      .map((file, index) => {
+        const format = getSubtitleFormat(file.name);
 
-  watchSessions.set(sessionId, session);
-  startWatchFileProgress(session);
+        if (
+          !format ||
+          !isSubtitleAssociatedWithVideo(file, selectedFile, videoFileCount)
+        ) {
+          return null;
+        }
 
-  extractEmbeddedSubtitles(session).catch(() => {
-    session.embeddedSubtitleStatus = "error";
-  });
+        const supported = isBrowserSubtitleFormat(format);
+        const language = getSubtitleLanguageFromName(file.name);
 
-  return getWatchSessionResponse(session);
+        return {
+          default: false,
+          format,
+          forced: /\bforced\b/i.test(file.name),
+          id: `${sessionId}-subtitle-${index}`,
+          index,
+          label: file.name,
+          language,
+          name: file.name,
+          source: "external",
+          supported,
+          url: supported
+            ? `http://127.0.0.1:${address.port}/subtitle/${sessionId}/${index}`
+            : null,
+        };
+      })
+      .filter(Boolean);
+
+    const preferredSidecar = sortSubtitlesByPreference(subtitles).find(
+      (subtitle) => subtitle.supported,
+    );
+    const preferredSubtitleFile = preferredSidecar
+      ? torrent.files[preferredSidecar.index]
+      : null;
+
+    if (preferredSubtitleFile && !preferredSubtitleFile.done) {
+      preferredSubtitleFile.select(20);
+      preferredSubtitleFile.once("done", () => {
+        if (!torrent.destroyed) {
+          preferredSubtitleFile.deselect();
+        }
+      });
+    }
+
+    const session = {
+      sessionId,
+      torrent,
+      fileIndex: selectedFileIndex,
+      fileName: selectedFile.name,
+      fileSize: selectedFile.length,
+      embeddedSubtitleStatus: "idle",
+      embeddedSubtitles: [],
+      consumerCount: 1,
+      mediaDuration: null,
+      origin,
+      ownsTorrent,
+      server,
+      selectedFile,
+      savePromise: null,
+      savedFilePath: null,
+      streamUrl,
+      subtitles,
+      subtitleProcesses: new Set(),
+      subtitleSegmentCache: new Map(),
+      subtitleSegmentPromises: new Map(),
+      tempFolderPath,
+      watchProgressInterval: null,
+      webContents: event.sender,
+    };
+
+    watchSessions.set(sessionId, session);
+    startWatchFileProgress(session);
+
+    extractEmbeddedSubtitles(session).catch(() => {
+      session.embeddedSubtitleStatus = "error";
+    });
+
+    return getWatchSessionResponse(session);
   } finally {
     finishStart();
   }
@@ -1568,9 +2150,19 @@ ipcMain.handle("stop-watch-session", async (event, sessionId) => {
   }
 
   try {
-    return await cleanupWatchSession(sessionId);
+    return await releaseWatchSession(sessionId);
   } catch (error) {
     return { error: error.message };
+  }
+});
+
+ipcMain.handle("cleanup-watch-sessions", async () => {
+  try {
+    await cleanupAllWatchSessions();
+
+    return { ok: true };
+  } catch (error) {
+    return { error: error.message, ok: false };
   }
 });
 
@@ -1617,6 +2209,12 @@ ipcMain.handle("inspect-watch-torrent", async (event, magnet) => {
     return { error: error.message };
   }
 
+  const cachedMetadata = torrentMetadataCache.get(infoHash);
+
+  if (cachedMetadata?.expiresAt > Date.now()) {
+    return cachedMetadata.value;
+  }
+
   const pendingInspection = torrentInspectionPromises.get(infoHash);
 
   if (pendingInspection) {
@@ -1631,7 +2229,8 @@ ipcMain.handle("inspect-watch-torrent", async (event, magnet) => {
     const existingTorrent = await torrentClient.get(magnet);
 
     if (existingTorrent) {
-      return waitForTorrentMetadata(existingTorrent);
+      await waitForTorrentMetadata(existingTorrent);
+      return cacheTorrentMetadata(existingTorrent);
     }
 
     const torrent = torrentClient.add(magnet, {
@@ -1639,7 +2238,12 @@ ipcMain.handle("inspect-watch-torrent", async (event, magnet) => {
       deselect: true,
     });
 
-    return waitForTorrentMetadata(torrent);
+    try {
+      await waitForTorrentMetadata(torrent);
+      return cacheTorrentMetadata(torrent);
+    } finally {
+      await destroyTorrent(torrent, false);
+    }
   })();
 
   torrentInspectionPromises.set(infoHash, inspectionPromise);
@@ -1677,9 +2281,95 @@ ipcMain.handle("get-release-live-stats", async (event, releases) => {
   return Promise.all(releases.map((release) => getLiveReleaseStats(release)));
 });
 
-ipcMain.handle(
-  "start-download",
-  async (event, magnet, folderPath, fileIndex) => {
+async function fetchTorrentFile(torrentUrl) {
+  if (
+    typeof torrentUrl !== "string" ||
+    !/^https?:\/\//i.test(torrentUrl)
+  ) {
+    throw new Error("Torrent file URL is invalid");
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(),
+    TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS,
+  );
+
+  try {
+    const response = await fetch(torrentUrl, { signal: controller.signal });
+
+    if (!response.ok) {
+      throw new Error(`Torrent file request failed: ${response.status}`);
+    }
+
+    const torrentFile = Buffer.from(await response.arrayBuffer());
+
+    if (torrentFile.length === 0 || torrentFile.length > 20 * 1024 * 1024) {
+      throw new Error("Torrent file response was invalid");
+    }
+
+    return torrentFile;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function addTorrentForDownload(job, torrentSource, options, timeoutMilliseconds) {
+  return new Promise((resolve, reject) => {
+    let addedTorrent = null;
+    let settled = false;
+    let timeout = null;
+
+    const rejectStart = (error) => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      clearTimeout(timeout);
+      job.cancelStart = null;
+      destroyTorrent(addedTorrent, false).finally(() => {
+        if (job.torrent === addedTorrent) {
+          job.torrent = null;
+        }
+
+        reject(error);
+      });
+    };
+
+    addedTorrent = torrentClient.add(torrentSource, options, (readyTorrent) => {
+      if (settled) {
+        return;
+      }
+
+      if (readyTorrent.infoHash !== job.infoHash) {
+        rejectStart(new Error("Torrent file did not match the selected release"));
+        return;
+      }
+
+      settled = true;
+      clearTimeout(timeout);
+      job.cancelStart = null;
+      job.torrent = readyTorrent;
+      resolve(readyTorrent);
+    });
+    job.torrent = addedTorrent;
+
+    if (!settled) {
+      job.cancelStart = () => rejectStart(new Error("Download canceled"));
+      timeout = setTimeout(() => {
+        rejectStart(new Error("Torrent metadata source timed out"));
+      }, timeoutMilliseconds);
+    }
+
+    addedTorrent.once("error", rejectStart);
+  });
+}
+
+async function startQueuedDownload(job) {
+  const { fileIndex, folderPath, magnet, torrentUrl } = job;
+  const event = { sender: job.webContents };
+
   if (!torrentClient) {
     return { error: "WebTorrent client is not ready", ok: false };
   }
@@ -1710,37 +2400,130 @@ ipcMain.handle(
     return { error: "Invalid download file index", ok: false };
   }
 
+  const sendStartStatus = (message, details = {}) => {
+    sendDownloadStartupProgress(event.sender, infoHash, message, {
+      destinationFolderPath: folderPath,
+      magnetUri: magnet,
+      name: job.name,
+      queueOrder: job.queueOrder,
+      queuePosition: 0,
+      ...details,
+    });
+  };
+  const failStart = (message) => {
+    sendStartStatus(message, {
+      eta: "Stopped",
+      message,
+      status: "error",
+    });
+
+    return { error: message, ok: false };
+  };
+
+  sendStartStatus("Preparing download...");
+
+  if (job.cancelRequested) {
+    return { error: "Download canceled", ok: false };
+  }
+
   const activeWatchSession = Array.from(watchSessions.values()).find(
     (session) => session.torrent?.infoHash === infoHash,
   );
+  const canPromoteWatchSession = Boolean(
+    activeWatchSession?.ownsTorrent &&
+      !activeWatchSession.torrent?.destroyed &&
+      !downloadInfoHashes.has(infoHash),
+  );
 
   try {
+    if (canPromoteWatchSession) {
+      sendStartStatus("Keeping the preview connection alive for download...");
+      await promoteWatchSessionToDownload(activeWatchSession, event.sender);
+
+      const torrent = activeWatchSession.torrent;
+      job.tempFolderPath = activeWatchSession.tempFolderPath;
+      job.torrent = torrent;
+
+      sendStartStatus("Checking the preview torrent file list...");
+      await waitForTorrentReady(torrent);
+
+      if (job.cancelRequested) {
+        await destroyTorrent(torrent, true);
+        await removeTempFolder(activeWatchSession.tempFolderPath);
+        return { error: "Download canceled", ok: false };
+      }
+
+      const selectedFile =
+        requestedFileIndex === null ? null : torrent.files[requestedFileIndex];
+
+      if (requestedFileIndex !== null && !selectedFile) {
+        await destroyTorrent(torrent, true);
+        await removeTempFolder(activeWatchSession.tempFolderPath);
+        return failStart("Selected download file was not found");
+      }
+
+      if (selectedFile && !isVideoFileName(selectedFile.name)) {
+        await destroyTorrent(torrent, true);
+        await removeTempFolder(activeWatchSession.tempFolderPath);
+        return failStart("Selected file is not a supported video");
+      }
+
+      sendStartStatus("Requesting download pieces from connected peers...");
+      selectDownloadContent(torrent, selectedFile);
+      kickstartDownload(torrent);
+
+      downloadInfoHashes.add(torrent.infoHash);
+      downloadFileIndexes.set(torrent.infoHash, requestedFileIndex);
+      console.log(`Promoted watch session to download: ${selectedFile?.name || torrent.name}`);
+      console.log(`Saving to: ${folderPath}`);
+      startDownloadProgressLogs(torrent, event.sender, selectedFile, {
+        copyOnComplete: { folderPath },
+        destinationFolderPath: folderPath,
+        magnetUri: magnet,
+        message: "Downloading with the preview peer connection.",
+        queueOrder: job.queueOrder,
+        tempFolderPath: activeWatchSession.tempFolderPath,
+      });
+
+      return {
+        fileIndex: requestedFileIndex,
+        infoHash: torrent.infoHash,
+        message: `Download started for ${selectedFile?.name || torrent.name}`,
+        ok: true,
+        reusedWatchSession: true,
+      };
+    }
+
     if (activeWatchSession) {
+      sendStartStatus("Stopping the preview stream before download...");
       await cleanupWatchSession(activeWatchSession.sessionId);
     }
 
     const pendingCleanup = watchCleanupPromises.get(infoHash);
 
     if (pendingCleanup) {
+      sendStartStatus("Waiting for preview cleanup to finish...");
       await pendingCleanup;
     }
+
+    if (job.cancelRequested) {
+      return { error: "Download canceled", ok: false };
+    }
   } catch (error) {
-    return {
-      error: `Could not finish the previous watch session: ${error.message}`,
-      ok: false,
-    };
+    return failStart(
+      `Could not finish the previous watch session: ${error.message}`,
+    );
   }
 
+  sendStartStatus("Checking for an existing download...");
   let existingTorrent = await torrentClient.get(magnet);
 
   if (existingTorrent && downloadInfoHashes.has(infoHash)) {
+    job.torrent = existingTorrent;
     const activeFileIndex = downloadFileIndexes.get(infoHash) ?? null;
 
     if (activeFileIndex !== requestedFileIndex) {
-      return {
-        error: "A different file from this torrent is already downloading",
-        ok: false,
-      };
+      return failStart("A different file from this torrent is already downloading");
     }
 
     await waitForTorrentReady(existingTorrent);
@@ -1750,10 +2533,15 @@ ipcMain.handle(
         : existingTorrent.files[requestedFileIndex];
 
     if (requestedFileIndex !== null && !selectedFile) {
-      return { error: "Selected download file was not found", ok: false };
+      return failStart("Selected download file was not found");
     }
 
-    startDownloadProgressLogs(existingTorrent, event.sender, selectedFile);
+    kickstartDownload(existingTorrent);
+    startDownloadProgressLogs(existingTorrent, event.sender, selectedFile, {
+      destinationFolderPath: folderPath,
+      magnetUri: magnet,
+      queueOrder: job.queueOrder,
+    });
 
     return {
       infoHash: existingTorrent.infoHash || infoHash,
@@ -1763,47 +2551,124 @@ ipcMain.handle(
   }
 
   if (existingTorrent) {
+    sendStartStatus("Clearing the previous torrent preview...");
     await destroyTorrent(existingTorrent, false);
     existingTorrent = null;
   }
 
   try {
-    const torrent = await new Promise((resolve, reject) => {
-      const addedTorrent = torrentClient.add(
-        magnet,
-        {
-          announce: ADDITIONAL_TRACKERS,
-          deselect: requestedFileIndex !== null,
-          path: folderPath,
-          strategy: "sequential",
-        },
-        resolve,
-      );
+    const torrentOptions = {
+      announce: ADDITIONAL_TRACKERS,
+      deselect: requestedFileIndex !== null,
+      path: folderPath,
+      strategy: "sequential",
+    };
+    const metadataSources = [];
+    const cachedMetadata = torrentMetadataCache.get(infoHash);
 
-      addedTorrent.once("error", reject);
+    if (
+      cachedMetadata?.expiresAt > Date.now() &&
+      cachedMetadata.torrentFile
+    ) {
+      metadataSources.push({
+        label: "cached torrent metadata",
+        source: cachedMetadata.torrentFile,
+        timeout: TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS,
+      });
+    }
+
+    if (metadataSources.length === 0 && torrentUrl) {
+      sendStartStatus("Fetching the torrent file for a faster start...");
+
+      try {
+        const torrentFile = await fetchTorrentFile(torrentUrl);
+        metadataSources.push({
+          label: "release torrent file",
+          source: torrentFile,
+          timeout: TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS,
+        });
+      } catch (error) {
+        console.warn("Could not fetch release torrent file:", error.message);
+      }
+    }
+
+    metadataSources.push({
+      label: "magnet peer discovery",
+      source: magnet,
+      timeout: TORRENT_METADATA_TIMEOUT_MILLISECONDS,
     });
+
+    let torrent = null;
+    let lastMetadataError = null;
+
+    for (const [sourceIndex, metadataSource] of metadataSources.entries()) {
+      if (job.cancelRequested) {
+        return { error: "Download canceled", ok: false };
+      }
+
+      sendStartStatus(`Connecting with ${metadataSource.label}...`);
+
+      try {
+        torrent = await addTorrentForDownload(
+          job,
+          metadataSource.source,
+          torrentOptions,
+          metadataSource.timeout,
+        );
+        break;
+      } catch (error) {
+        lastMetadataError = error;
+
+        if (job.cancelRequested) {
+          return { error: "Download canceled", ok: false };
+        }
+
+        if (sourceIndex < metadataSources.length - 1) {
+          sendStartStatus(
+            "That metadata source did not respond. Trying the next one...",
+          );
+        }
+      }
+    }
+
+    if (!torrent) {
+      throw new Error(
+        `${lastMetadataError?.message || "Torrent metadata could not be loaded"}. The next queued download will start.`,
+      );
+    }
+
+    if (job.cancelRequested) {
+      await destroyTorrent(torrent, false);
+      return { error: "Download canceled", ok: false };
+    }
+
+    cacheTorrentMetadata(torrent);
+    sendStartStatus("Selecting the requested file...");
     const selectedFile =
       requestedFileIndex === null ? null : torrent.files[requestedFileIndex];
 
     if (requestedFileIndex !== null && !selectedFile) {
       await destroyTorrent(torrent, false);
-      return { error: "Selected download file was not found", ok: false };
+      return failStart("Selected download file was not found");
     }
 
     if (selectedFile && !isVideoFileName(selectedFile.name)) {
       await destroyTorrent(torrent, false);
-      return { error: "Selected file is not a supported video", ok: false };
+      return failStart("Selected file is not a supported video");
     }
 
-    if (selectedFile) {
-      selectedFile.select(10);
-    }
+    selectDownloadContent(torrent, selectedFile);
+    kickstartDownload(torrent);
 
     downloadInfoHashes.add(torrent.infoHash);
     downloadFileIndexes.set(torrent.infoHash, requestedFileIndex);
     console.log(`Started downloading: ${selectedFile?.name || torrent.name}`);
     console.log(`Saving to: ${folderPath}`);
-    startDownloadProgressLogs(torrent, event.sender, selectedFile);
+    startDownloadProgressLogs(torrent, event.sender, selectedFile, {
+      destinationFolderPath: folderPath,
+      magnetUri: magnet,
+      queueOrder: job.queueOrder,
+    });
 
     return {
       fileIndex: requestedFileIndex,
@@ -1812,10 +2677,250 @@ ipcMain.handle(
       ok: true,
     };
   } catch (error) {
+    return failStart(error.message);
+  }
+}
+
+ipcMain.handle(
+  "start-download",
+  async (event, magnet, folderPath, fileIndex, torrentUrl) => {
+  if (!torrentClient) {
+    return { error: "WebTorrent client is not ready", ok: false };
+  }
+
+  if (typeof magnet !== "string" || !magnet.startsWith("magnet:?")) {
+    return { error: "Invalid magnet URI", ok: false };
+  }
+
+  if (!folderPath) {
+    return { error: "Missing download folder", ok: false };
+  }
+
+  let infoHash = null;
+
+  try {
+    infoHash = getMagnetInfo(magnet).infoHash;
+  } catch (error) {
     return { error: error.message, ok: false };
   }
+
+  const requestedFileIndex =
+    fileIndex === undefined || fileIndex === null ? null : Number(fileIndex);
+
+  if (
+    requestedFileIndex !== null &&
+    (!Number.isInteger(requestedFileIndex) || requestedFileIndex < 0)
+  ) {
+    return { error: "Invalid download file index", ok: false };
+  }
+
+  const duplicateJob = [activeDownloadJob, ...queuedDownloads].find(
+    (job) => job?.infoHash === infoHash,
+  );
+
+  if (duplicateJob) {
+    if (duplicateJob.fileIndex !== requestedFileIndex) {
+      return {
+        error: "A different file from this torrent is already queued",
+        ok: false,
+      };
+    }
+
+    duplicateJob.webContents = event.sender;
+
+    if (duplicateJob === activeDownloadJob) {
+      const monitor = getActiveDownloadMonitor(infoHash);
+
+      if (monitor) {
+        monitor.webContents = event.sender;
+        monitor.reportProgress();
+      } else {
+        sendQueuedDownloadProgress(duplicateJob, {
+          message: "This download is already starting...",
+          status: "starting",
+        });
+      }
+    } else {
+      sendQueuedDownloadProgress(duplicateJob);
+    }
+
+    return {
+      infoHash,
+      message:
+        duplicateJob === activeDownloadJob
+          ? "Download is already active."
+          : "Download is already queued.",
+      ok: true,
+      queueOrder: duplicateJob.queueOrder,
+      queued: duplicateJob !== activeDownloadJob,
+    };
+  }
+
+  nextDownloadQueueOrder += 1;
+  const job = {
+    cancelRequested: false,
+    fileIndex: requestedFileIndex,
+    folderPath,
+    infoHash,
+    magnet,
+    name: getMagnetDisplayName(magnet),
+    queueOrder: nextDownloadQueueOrder,
+    torrent: null,
+    torrentUrl,
+    webContents: event.sender,
+  };
+
+  queuedDownloads.push(job);
+  sendQueuedDownloadProgress(job);
+  processDownloadQueue();
+
+  return {
+    infoHash,
+    message:
+      activeDownloadJob === job
+        ? "Download is starting."
+        : `Added to download queue at position ${queuedDownloads.indexOf(job) + 1}.`,
+    ok: true,
+    queueOrder: job.queueOrder,
+    queued: activeDownloadJob !== job,
+  };
   },
 );
+
+ipcMain.handle("pause-download", (event, infoHash) => {
+  const monitor = getActiveDownloadMonitor(infoHash);
+
+  if (!monitor || !downloadInfoHashes.has(infoHash.toLowerCase())) {
+    return { error: "Download was not found", ok: false };
+  }
+
+  try {
+    monitor.webContents = event.sender;
+    monitor.status = "paused";
+    monitor.torrent.pause();
+    deselectDownloadContent(monitor.torrent, monitor.selectedFile);
+    monitor.reportProgress("paused", {
+      message: "Download paused.",
+    });
+
+    return { ok: true, status: "paused" };
+  } catch (error) {
+    return { error: error.message, ok: false };
+  }
+});
+
+ipcMain.handle("resume-download", (event, infoHash) => {
+  const monitor = getActiveDownloadMonitor(infoHash);
+
+  if (!monitor || !downloadInfoHashes.has(infoHash.toLowerCase())) {
+    return { error: "Download was not found", ok: false };
+  }
+
+  try {
+    monitor.webContents = event.sender;
+    selectDownloadContent(monitor.torrent, monitor.selectedFile);
+    kickstartDownload(monitor.torrent);
+    monitor.reportProgress("downloading", {
+      message: "Download resumed.",
+    });
+
+    return { ok: true, status: "downloading" };
+  } catch (error) {
+    return { error: error.message, ok: false };
+  }
+});
+
+ipcMain.handle("cancel-download", async (event, infoHash) => {
+  const normalizedInfoHash =
+    typeof infoHash === "string" ? infoHash.toLowerCase() : "";
+  const queuedIndex = queuedDownloads.findIndex(
+    (job) => job.infoHash === normalizedInfoHash,
+  );
+
+  if (queuedIndex >= 0) {
+    const [job] = queuedDownloads.splice(queuedIndex, 1);
+    job.webContents = event.sender;
+    sendQueuedDownloadProgress(job, {
+      eta: "Canceled",
+      message: "Queued download canceled.",
+      queuePosition: 0,
+      status: "canceled",
+    });
+    refreshQueuedDownloadPositions();
+
+    return { ok: true, status: "canceled" };
+  }
+
+  const monitor = getActiveDownloadMonitor(infoHash);
+
+  if (!monitor && activeDownloadJob?.infoHash === normalizedInfoHash) {
+    activeDownloadJob.cancelRequested = true;
+    activeDownloadJob.webContents = event.sender;
+    sendQueuedDownloadProgress(activeDownloadJob, {
+      eta: "Canceled",
+      message: "Download canceled.",
+      status: "canceled",
+    });
+
+    if (activeDownloadJob.cancelStart) {
+      activeDownloadJob.cancelStart();
+    } else if (activeDownloadJob.torrent) {
+      destroyTorrent(
+        activeDownloadJob.torrent,
+        Boolean(activeDownloadJob.tempFolderPath),
+      ).catch((error) => {
+        console.error("Could not stop starting download:", error);
+      });
+    }
+
+    return { ok: true, status: "canceled" };
+  }
+
+  if (!monitor || !downloadInfoHashes.has(normalizedInfoHash)) {
+    return { error: "Download was not found", ok: false };
+  }
+
+  try {
+    monitor.webContents = event.sender;
+    monitor.settled = true;
+    monitor.reportProgress("canceled", {
+      message: "Download canceled.",
+    });
+    clearDownloadTracking(monitor.torrent.infoHash);
+    await destroyTorrent(monitor.torrent, Boolean(monitor.copyOnComplete));
+    await removeTempFolder(monitor.tempFolderPath);
+    finishActiveDownloadJob(monitor.torrent.infoHash);
+
+    return { ok: true, status: "canceled" };
+  } catch (error) {
+    return { error: error.message, ok: false };
+  }
+});
+
+ipcMain.handle("get-download-settings", () => ({
+  downloadSpeedLimitBytesPerSecond,
+  ok: true,
+}));
+
+ipcMain.handle("set-download-speed-limit", (event, bytesPerSecond) => {
+  const requestedLimit = Number(bytesPerSecond);
+
+  if (
+    !Number.isFinite(requestedLimit) ||
+    (requestedLimit !== -1 && requestedLimit <= 0)
+  ) {
+    return { error: "Invalid download speed limit", ok: false };
+  }
+
+  downloadSpeedLimitBytesPerSecond =
+    requestedLimit < 0 ? -1 : Math.round(requestedLimit);
+  torrentClient?.throttleDownload(downloadSpeedLimitBytesPerSecond);
+
+  return {
+    downloadSpeedLimitBytesPerSecond,
+    ok: true,
+  };
+});
 
 app.whenReady().then(async () => {
   await loadWebTorrent();
@@ -1842,9 +2947,12 @@ app.on("before-quit", async (event) => {
   event.preventDefault();
 
   try {
-    await cleanupAllWatchSessions();
+    await Promise.allSettled([
+      cleanupAllDownloads(),
+      cleanupAllWatchSessions(),
+    ]);
   } catch (error) {
-    console.error("Could not clean up watch sessions:", error);
+    console.error("Could not clean up temporary sessions:", error);
   } finally {
     isQuittingAfterCleanup = true;
     app.quit();
