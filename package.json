@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "A desktop anime streaming and download client built with Electron and React.",
   "author": "Enrique Ninio",
-  "license": "UNLICENSED",
+  "license": "0BSD",
   "homepage": "https://github.com/Sandicuss/Nyaanime#readme",
   "repository": {
     "type": "git",
