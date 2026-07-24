@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*.*.*"
@@ -22,7 +23,11 @@ jobs:
           node-version: 22.14.0
           cache: npm
 
+      - name: Use the lockfile npm version
+        run: npm install --global npm@11.6.2
+
       - name: Verify tag matches package version
+        if: github.event_name == 'push'
         shell: pwsh
         run: |
           $packageVersion = (Get-Content package.json | ConvertFrom-Json).version
