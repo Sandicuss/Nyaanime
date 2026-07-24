@@ -10,7 +10,29 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+release
+coverage
+.nyc_output
+test-results
+playwright-report
+.vite
+.cache
+.eslintcache
 *.local
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Temporary files
+tmp
+temp
+*.tmp
 
 .agents
 .codex
@@ -20,6 +42,8 @@ dist-ssr
 !.vscode/extensions.json
 .idea
 .DS_Store
+Thumbs.db
+Desktop.ini
 *.suo
 *.ntvs*
 *.njsproj

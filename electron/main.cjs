@@ -6,20 +6,38 @@ const path = require("path");
 const http = require("http");
 const { execFile, spawn } = require("child_process");
 const { promisify } = require("util");
-const ffmpegPath = require("ffmpeg-static");
-const ffprobePath = require("ffprobe-static").path;
+const { autoUpdater } = require("electron-updater");
+const bundledFfmpegPath = require("ffmpeg-static");
+const bundledFfprobePath = require("ffprobe-static").path;
 const {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
   parseHttpByteRange,
 } = require("./watch-utils.cjs");
 const { parseNyaaRss } = require("./release-utils.cjs");
+const {
+  getUpdateErrorMessage,
+  normalizeReleaseNotes,
+} = require("./update-utils.cjs");
 
 const execFileAsync = promisify(execFile);
+
+function getPackagedExecutablePath(executablePath) {
+  if (!app.isPackaged || !executablePath) {
+    return executablePath;
+  }
+
+  return executablePath.replace("app.asar", "app.asar.unpacked");
+}
+
+const ffmpegPath = getPackagedExecutablePath(bundledFfmpegPath);
+const ffprobePath = getPackagedExecutablePath(bundledFfprobePath);
 
 let WebTorrent = null;
 let TrackerClient = null;
 let torrentClient = null;
+let mainWindow = null;
+let updateCheckInterval = null;
 const downloadLogIntervals = new Map();
 const watchSessions = new Map();
 const watchCleanupPromises = new Map();
@@ -46,6 +64,12 @@ let isQuittingAfterCleanup = false;
 let nextWatchSessionSerial = 0;
 let nextWatchLeaseSerial = 0;
 let nextWatchPreparationSerial = 0;
+let updateState = {
+  currentVersion: app.getVersion(),
+  error: null,
+  isPackaged: app.isPackaged,
+  status: app.isPackaged ? "idle" : "disabled",
+};
 
 const SUBTITLE_SEGMENT_SECONDS = 10;
 const SUBTITLE_SEGMENT_OVERLAP_SECONDS = 1;
@@ -66,6 +90,8 @@ const TORRENT_METADATA_TIMEOUT_MILLISECONDS = 90 * 1000;
 const TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS = 15 * 1000;
 const NYAA_SEARCH_TIMEOUT_MILLISECONDS = 15 * 1000;
 const NYAA_SEARCH_CACHE_MILLISECONDS = 2 * 60 * 1000;
+const UPDATE_CHECK_INTERVAL_MILLISECONDS = 4 * 60 * 60 * 1000;
+const UPDATE_STARTUP_DELAY_MILLISECONDS = 15 * 1000;
 
 const ADDITIONAL_TRACKERS = [
   "udp://tracker.opentrackr.org:1337/announce",
@@ -986,13 +1012,16 @@ async function getLiveReleaseStats(release, forceRefresh = false) {
 
 function createWindow() {
   nativeTheme.themeSource = "dark";
+  const iconPath = app.isPackaged
+    ? path.join(process.resourcesPath, "icon.png")
+    : path.join(__dirname, "..", "src", "assets", "cat-logo-icon.png");
 
-  const window = new BrowserWindow({
+  mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
     autoHideMenuBar: true,
     backgroundColor: "#0f1012",
-    icon: path.join(__dirname, "..", "src", "assets", "cat-logo-icon.png"),
+    icon: iconPath,
     titleBarStyle: "hidden",
     titleBarOverlay: {
       color: "#0f1012",
@@ -1007,8 +1036,145 @@ function createWindow() {
     },
   });
 
-  window.setMenuBarVisibility(false);
-  window.loadURL("http://localhost:5173");
+  mainWindow.setMenuBarVisibility(false);
+
+  if (app.isPackaged) {
+    mainWindow.loadFile(path.join(__dirname, "..", "dist", "index.html"));
+  } else {
+    mainWindow.loadURL(
+      process.env.VITE_DEV_SERVER_URL || "http://localhost:5173",
+    );
+  }
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+}
+
+function sendUpdateState() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("app-update-state", { ...updateState });
+  }
+}
+
+function setUpdateState(patch) {
+  updateState = {
+    ...updateState,
+    ...patch,
+    currentVersion: app.getVersion(),
+    isPackaged: app.isPackaged,
+  };
+  sendUpdateState();
+
+  return { ...updateState };
+}
+
+function hasUpdateBlockingActivity() {
+  return Boolean(
+    activeDownloadJob ||
+      downloadInfoHashes.size > 0 ||
+      watchSessions.size > 0 ||
+      watchPreparationRequests.size > 0,
+  );
+}
+
+async function checkForAppUpdates(manual = false) {
+  if (!app.isPackaged) {
+    return setUpdateState({
+      error: null,
+      manual,
+      status: "disabled",
+    });
+  }
+
+  setUpdateState({
+    error: null,
+    manual,
+    status: "checking",
+  });
+
+  try {
+    await autoUpdater.checkForUpdates();
+  } catch (error) {
+    setUpdateState({
+      error: getUpdateErrorMessage(error),
+      status: "error",
+    });
+  }
+
+  return { ...updateState };
+}
+
+function configureAutoUpdater() {
+  if (!app.isPackaged) {
+    return;
+  }
+
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = false;
+  autoUpdater.allowPrerelease = false;
+
+  autoUpdater.on("update-available", (info) => {
+    setUpdateState({
+      error: null,
+      progressPercent: 0,
+      releaseDate: info.releaseDate ?? null,
+      releaseName: info.releaseName ?? null,
+      releaseNotes: normalizeReleaseNotes(info.releaseNotes),
+      status: "available",
+      version: info.version,
+    });
+  });
+
+  autoUpdater.on("update-not-available", (info) => {
+    setUpdateState({
+      error: null,
+      releaseDate: info?.releaseDate ?? null,
+      releaseName: null,
+      releaseNotes: "",
+      status: "current",
+      version: info?.version ?? app.getVersion(),
+    });
+  });
+
+  autoUpdater.on("download-progress", (progress) => {
+    setUpdateState({
+      bytesPerSecond: progress.bytesPerSecond ?? 0,
+      progressPercent: progress.percent ?? 0,
+      status: "downloading",
+      transferred: progress.transferred ?? 0,
+      total: progress.total ?? 0,
+    });
+  });
+
+  autoUpdater.on("update-downloaded", (info) => {
+    setUpdateState({
+      error: null,
+      progressPercent: 100,
+      releaseDate: info.releaseDate ?? updateState.releaseDate ?? null,
+      releaseName: info.releaseName ?? updateState.releaseName ?? null,
+      releaseNotes:
+        normalizeReleaseNotes(info.releaseNotes) ||
+        updateState.releaseNotes ||
+        "",
+      status: "downloaded",
+      version: info.version,
+    });
+  });
+
+  autoUpdater.on("error", (error) => {
+    setUpdateState({
+      error: getUpdateErrorMessage(error),
+      status: "error",
+    });
+  });
+
+  setTimeout(() => {
+    checkForAppUpdates(false);
+  }, UPDATE_STARTUP_DELAY_MILLISECONDS);
+  updateCheckInterval = setInterval(() => {
+    checkForAppUpdates(false);
+  }, UPDATE_CHECK_INTERVAL_MILLISECONDS);
 }
 
 function getTorrentMetadata(torrent) {
@@ -3941,6 +4107,67 @@ ipcMain.handle("choose-download-folder", async () => {
   }
 });
 
+ipcMain.handle("get-app-update-state", () => ({ ...updateState }));
+
+ipcMain.handle("check-for-app-updates", (event, options = {}) =>
+  checkForAppUpdates(Boolean(options?.manual)),
+);
+
+ipcMain.handle("download-app-update", async () => {
+  if (!app.isPackaged || updateState.status !== "available") {
+    return { ...updateState };
+  }
+
+  setUpdateState({
+    error: null,
+    progressPercent: 0,
+    status: "downloading",
+  });
+
+  try {
+    await autoUpdater.downloadUpdate();
+  } catch (error) {
+    setUpdateState({
+      error: getUpdateErrorMessage(error),
+      status: "error",
+    });
+  }
+
+  return { ...updateState };
+});
+
+ipcMain.handle("install-app-update", () => {
+  if (updateState.status !== "downloaded") {
+    return {
+      error: "The update has not finished downloading.",
+      ok: false,
+    };
+  }
+
+  if (hasUpdateBlockingActivity()) {
+    return {
+      error: "Stop playback and finish or cancel active downloads first.",
+      ok: false,
+    };
+  }
+
+  setImmediate(async () => {
+    clearInterval(updateCheckInterval);
+
+    try {
+      await cleanupAllWatchSessions();
+      await cleanupAllDownloads();
+    } catch (error) {
+      console.error("Could not clean up before installing the update:", error);
+    } finally {
+      isQuittingAfterCleanup = true;
+      autoUpdater.quitAndInstall(false, true);
+    }
+  });
+
+  return { ok: true };
+});
+
 async function searchNyaaRss(query, forceRefresh = false) {
   const requestUrl = new URL("https://nyaa.si/");
   requestUrl.search = new URLSearchParams({
@@ -4869,6 +5096,7 @@ app.whenReady().then(async () => {
   });
 
   createWindow();
+  configureAutoUpdater();
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -4883,6 +5111,7 @@ app.on("before-quit", async (event) => {
   }
 
   event.preventDefault();
+  clearInterval(updateCheckInterval);
 
   try {
     await cleanupAllWatchSessions();

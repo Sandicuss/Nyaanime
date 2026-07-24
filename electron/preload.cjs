@@ -4,6 +4,18 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('myAPI', {
   // Expose a function that wraps IPC invoking
   fetchData: (payload) => ipcRenderer.invoke('request-system-data', payload),
+  getAppUpdateState: () => ipcRenderer.invoke('get-app-update-state'),
+  checkForAppUpdates: (options = {}) =>
+    ipcRenderer.invoke('check-for-app-updates', options),
+  downloadAppUpdate: () => ipcRenderer.invoke('download-app-update'),
+  installAppUpdate: () => ipcRenderer.invoke('install-app-update'),
+  onAppUpdateState: (callback) => {
+    const listener = (event, updateState) => callback(updateState);
+
+    ipcRenderer.on('app-update-state', listener);
+
+    return () => ipcRenderer.removeListener('app-update-state', listener);
+  },
   chooseDownloadFolder: () => ipcRenderer.invoke('choose-download-folder'),
   getReleaseLiveStats: (releases, options = {}) =>
     ipcRenderer.invoke('get-release-live-stats', releases, options),

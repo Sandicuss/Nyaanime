@@ -1,0 +1,47 @@
+appId: com.nyaanime.desktop
+productName: NyaAnime
+copyright: Copyright © 2026 Enrique Ninio
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+
+asar: true
+asarUnpack:
+  - node_modules/ffmpeg-static/**/*
+  - node_modules/ffprobe-static/**/*
+  - "**/*.node"
+
+extraResources:
+  - from: build/icon.png
+    to: icon.png
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.png
+  executableName: NyaAnime
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: NyaAnime
+  artifactName: Nyaanime-Setup-${version}.${ext}
+
+publish:
+  provider: github
+  owner: Sandicuss
+  repo: Nyaanime
+  releaseType: release
+
+releaseInfo:
+  releaseNotesFile: release-notes.md

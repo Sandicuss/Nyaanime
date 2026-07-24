@@ -20,6 +20,7 @@ import AiringSchedule from "./AiringSchedule.jsx";
 import AnimeCard from "./AnimeCard.jsx";
 import AnimeDetails from "./AnimeDetails.jsx";
 import TorrentDetails from "./TorrentDetails.jsx";
+import UpdateManager from "./UpdateManager.jsx";
 import WatchPage from "./WatchPage.jsx";
 import sonicRunning from "./assets/sonic-running.gif";
 
@@ -35,6 +36,7 @@ function AppTopBar({
   onPauseDownload,
   onResumeDownload,
   onSpeedLimitChange,
+  updateBusy,
 }) {
   const activeDownloadCount = downloads.filter((download) =>
     isDownloadActive(download.status),
@@ -50,129 +52,140 @@ function AppTopBar({
         <strong>NyaAnime</strong>
       </button>
 
-      <details className="download-dropdown">
-        <summary>
-          <span>Downloads</span>
-          <b>{activeDownloadCount}</b>
-        </summary>
+      <div className="app-top-actions">
+        <UpdateManager busy={updateBusy} />
 
-        <div className="download-dropdown-panel">
-          <header className="download-dropdown-header">
-            <div>
-              <span>Transfers</span>
-              <strong>
-                {downloads.length === 0
-                  ? "No downloads"
-                  : `${downloads.length} ${downloads.length === 1 ? "item" : "items"}`}
-              </strong>
-            </div>
+        <details className="download-dropdown">
+          <summary>
+            <span>Downloads</span>
+            <b>{activeDownloadCount}</b>
+          </summary>
 
-            {settledDownloadCount > 0 && (
-              <button
-                type="button"
-                className="text-button"
-                onClick={onClearSettledDownloads}
-              >
-                Clear finished
-              </button>
-            )}
-          </header>
+          <div className="download-dropdown-panel">
+            <header className="download-dropdown-header">
+              <div>
+                <span>Transfers</span>
+                <strong>
+                  {downloads.length === 0
+                    ? "No downloads"
+                    : `${downloads.length} ${downloads.length === 1 ? "item" : "items"}`}
+                </strong>
+              </div>
 
-          <DownloadSpeedLimit
-            bytesPerSecond={downloadSpeedLimitBytesPerSecond}
-            error={downloadSpeedLimitError}
-            onChange={onSpeedLimitChange}
-          />
+              {settledDownloadCount > 0 && (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={onClearSettledDownloads}
+                >
+                  Clear finished
+                </button>
+              )}
+            </header>
 
-          {downloads.length === 0 ? (
-            <p className="download-dropdown-empty">No active downloads.</p>
-          ) : (
-            <div className="download-dropdown-list">
-              {downloads.map((download) => {
-                const actionLoading =
-                  downloadActionLoadingByInfoHash[download.infoHash] ?? "";
-                const controllable = canControlDownload(download.status);
-                const cancelable = canCancelDownload(download.status);
-                const paused = download.status === "paused";
+            <DownloadSpeedLimit
+              bytesPerSecond={downloadSpeedLimitBytesPerSecond}
+              error={downloadSpeedLimitError}
+              onChange={onSpeedLimitChange}
+            />
 
-                return (
-                  <article
-                    className={`download-dropdown-item download-status-${download.status}`}
-                    key={download.infoHash}
-                  >
-                    <div className="download-dropdown-item-heading">
-                      <div>
-                        <span>{getDownloadStatusLabel(download.status)}</span>
-                        <strong title={download.name}>
-                          {download.name || "Preparing torrent"}
-                        </strong>
+            {downloads.length === 0 ? (
+              <p className="download-dropdown-empty">No active downloads.</p>
+            ) : (
+              <div className="download-dropdown-list">
+                {downloads.map((download) => {
+                  const actionLoading =
+                    downloadActionLoadingByInfoHash[download.infoHash] ?? "";
+                  const controllable = canControlDownload(download.status);
+                  const cancelable = canCancelDownload(download.status);
+                  const paused = download.status === "paused";
+
+                  return (
+                    <article
+                      className={`download-dropdown-item download-status-${download.status}`}
+                      key={download.infoHash}
+                    >
+                      <div className="download-dropdown-item-heading">
+                        <div>
+                          <span>{getDownloadStatusLabel(download.status)}</span>
+                          <strong title={download.name}>
+                            {download.name || "Preparing torrent"}
+                          </strong>
+                        </div>
+                        <b>{formatPercent(download.progress)}</b>
                       </div>
-                      <b>{formatPercent(download.progress)}</b>
-                    </div>
 
-                    <progress max="1" value={clampProgress(download.progress)} />
+                      <progress
+                        max="1"
+                        value={clampProgress(download.progress)}
+                      />
 
-                    <dl className="download-dropdown-stats">
-                      <div>
-                        <dt>Speed</dt>
-                        <dd>{formatSpeed(download.downloadSpeed)}</dd>
-                      </div>
-                      <div>
-                        <dt>ETA</dt>
-                        <dd>{getDownloadEtaLabel(download)}</dd>
-                      </div>
-                      <div>
-                        <dt>Peers</dt>
-                        <dd>{download.peers ?? 0}</dd>
-                      </div>
-                    </dl>
+                      <dl className="download-dropdown-stats">
+                        <div>
+                          <dt>Speed</dt>
+                          <dd>{formatSpeed(download.downloadSpeed)}</dd>
+                        </div>
+                        <div>
+                          <dt>ETA</dt>
+                          <dd>{getDownloadEtaLabel(download)}</dd>
+                        </div>
+                        <div>
+                          <dt>Peers</dt>
+                          <dd>{download.peers ?? 0}</dd>
+                        </div>
+                      </dl>
 
-                    {download.message && (
-                      <p className="download-dropdown-message">
-                        {download.message}
-                      </p>
-                    )}
+                      {download.message && (
+                        <p className="download-dropdown-message">
+                          {download.message}
+                        </p>
+                      )}
 
-                    {cancelable && (
-                      <div className="download-dropdown-actions">
-                        {controllable && (
+                      {cancelable && (
+                        <div className="download-dropdown-actions">
+                          {controllable && (
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              disabled={Boolean(actionLoading)}
+                              onClick={() =>
+                                paused
+                                  ? onResumeDownload(download.infoHash)
+                                  : onPauseDownload(download.infoHash)
+                              }
+                            >
+                              {actionLoading === "pause"
+                                ? "Pausing..."
+                                : actionLoading === "resume"
+                                  ? "Resuming..."
+                                  : paused
+                                    ? "Resume"
+                                    : "Pause"}
+                            </button>
+                          )}
+
                           <button
                             type="button"
-                            className="secondary-button"
+                            className="danger-button"
                             disabled={Boolean(actionLoading)}
                             onClick={() =>
-                              paused
-                                ? onResumeDownload(download.infoHash)
-                                : onPauseDownload(download.infoHash)
+                              onCancelDownload(download.infoHash)
                             }
                           >
-                            {actionLoading === "pause"
-                              ? "Pausing..."
-                              : actionLoading === "resume"
-                                ? "Resuming..."
-                                : paused
-                                  ? "Resume"
-                                  : "Pause"}
+                            {actionLoading === "cancel"
+                              ? "Canceling..."
+                              : "Cancel"}
                           </button>
-                        )}
-
-                        <button
-                          type="button"
-                          className="danger-button"
-                          disabled={Boolean(actionLoading)}
-                          onClick={() => onCancelDownload(download.infoHash)}
-                        >
-                          {actionLoading === "cancel" ? "Canceling..." : "Cancel"}
-                        </button>
-                      </div>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </details>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </details>
+      </div>
     </header>
   );
 }
@@ -706,6 +719,10 @@ function App() {
         onPauseDownload={handlePauseDownload}
         onResumeDownload={handleResumeDownload}
         onSpeedLimitChange={handleDownloadSpeedLimitChange}
+        updateBusy={
+          watchPageVisible ||
+          downloads.some((download) => isDownloadActive(download.status))
+        }
       />
       {renderPage()}
     </div>

@@ -147,6 +147,112 @@ h4 {
   letter-spacing: 0;
 }
 
+.app-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.app-update-button {
+  min-height: 38px;
+  padding: 0 12px;
+  border: 1px solid #333741;
+  border-radius: 5px;
+  color: #d8dae0;
+  background: #17191d;
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 750;
+}
+
+.app-update-button:hover,
+.app-update-button.update-status-available,
+.app-update-button.update-status-downloaded {
+  border-color: #e85466;
+  color: #fff;
+  background: #25191d;
+}
+
+.update-dialog-backdrop {
+  position: fixed;
+  z-index: 200;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgb(5 6 8 / 76%);
+  backdrop-filter: blur(6px);
+}
+
+.update-dialog {
+  width: min(560px, 100%);
+  max-height: min(680px, calc(100vh - 48px));
+  overflow-y: auto;
+  padding: 26px;
+  border: 1px solid #3c414a;
+  border-radius: 8px;
+  background: #17191d;
+  box-shadow: 0 28px 70px rgb(0 0 0 / 55%);
+}
+
+.update-dialog h2 {
+  margin-bottom: 10px;
+  font-size: 1.55rem;
+}
+
+.update-version-copy {
+  color: #b9bdc5;
+  line-height: 1.6;
+}
+
+.update-release-notes {
+  margin: 20px 0;
+  padding: 15px;
+  border: 1px solid #30343b;
+  border-radius: 6px;
+  background: #111316;
+}
+
+.update-release-notes strong {
+  display: block;
+  margin-bottom: 8px;
+  color: #f4f2ed;
+}
+
+.update-release-notes p {
+  margin: 0;
+  color: #ced0d5;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.update-dialog progress {
+  width: 100%;
+  height: 10px;
+  margin: 14px 0;
+  accent-color: #e85466;
+}
+
+.update-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  align-items: center;
+}
+
+.update-dialog-actions button {
+  min-height: 40px;
+  padding: 0 14px;
+}
+
+.update-warning {
+  padding: 10px 12px;
+  border: 1px solid #66572d;
+  border-radius: 5px;
+  color: #f2dda0;
+  background: #282312;
+}
+
 .sonic-search-runner {
   position: fixed;
   z-index: 75;
