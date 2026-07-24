@@ -43,7 +43,31 @@ function getUpdateErrorMessage(error) {
     .trim();
 }
 
+function shouldIgnoreRepeatedUpdateAvailability(
+  currentState,
+  announcedVersion,
+) {
+  const currentVersion = String(currentState?.version ?? "").trim();
+  const nextVersion = String(announcedVersion ?? "").trim();
+
+  return Boolean(
+    currentVersion &&
+      currentVersion === nextVersion &&
+      ["available", "downloading", "downloaded"].includes(
+        currentState?.status,
+      ),
+  );
+}
+
+function shouldStartUpdateCheck(currentState) {
+  return !["checking", "downloading", "downloaded"].includes(
+    currentState?.status,
+  );
+}
+
 module.exports = {
   getUpdateErrorMessage,
   normalizeReleaseNotes,
+  shouldIgnoreRepeatedUpdateAvailability,
+  shouldStartUpdateCheck,
 };

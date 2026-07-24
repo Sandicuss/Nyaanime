@@ -1,4 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import {
+  getAutomaticUpdatePromptKey,
+  shouldAutomaticallyOpenUpdateDialog,
+} from "./updatePrompt.js";
 
 const SKIPPED_UPDATE_KEY = "nyaanime-skipped-update-version";
 
@@ -18,40 +22,43 @@ function getButtonLabel(updateState) {
 }
 
 function UpdateManager({ busy = false }) {
+  const lastAutomaticPromptKeyRef = useRef("");
   const [updateState, setUpdateState] = useState(null);
   const [dialogVisible, setDialogVisible] = useState(false);
   const [installError, setInstallError] = useState("");
 
   useEffect(() => {
     let canceled = false;
-    const removeListener = window.myAPI?.onAppUpdateState?.((state) => {
+
+    function receiveUpdateState(state) {
       if (canceled) {
         return;
       }
 
       setUpdateState(state);
+      const promptKey = getAutomaticUpdatePromptKey(state);
 
       if (
-        ["available", "downloading", "downloaded"].includes(state.status)
+        shouldAutomaticallyOpenUpdateDialog({
+          lastPromptKey: lastAutomaticPromptKeyRef.current,
+          skippedVersion: localStorage.getItem(SKIPPED_UPDATE_KEY),
+          updateState: state,
+        })
       ) {
-        const skippedVersion = localStorage.getItem(SKIPPED_UPDATE_KEY);
-
-        if (
-          state.status !== "available" ||
-          skippedVersion !== state.version
-        ) {
-          setDialogVisible(true);
-        }
+        setDialogVisible(true);
       }
-    });
+
+      if (promptKey) {
+        lastAutomaticPromptKeyRef.current = promptKey;
+      }
+    }
+
+    const removeListener =
+      window.myAPI?.onAppUpdateState?.(receiveUpdateState);
 
     window.myAPI
       ?.getAppUpdateState?.()
-      .then((state) => {
-        if (!canceled) {
-          setUpdateState(state);
-        }
-      })
+      .then(receiveUpdateState)
       .catch(() => {});
 
     return () => {

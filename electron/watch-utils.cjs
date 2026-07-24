@@ -59,6 +59,41 @@ function parseHttpByteRange(rangeHeader, fileSize) {
   };
 }
 
+function calculateTorrentFilePieceRange({
+  fileOffset,
+  fileSize,
+  pieceCount,
+  pieceLength,
+}) {
+  const lastFileByte = fileOffset + fileSize - 1;
+
+  if (
+    !Number.isSafeInteger(fileOffset) ||
+    !Number.isSafeInteger(fileSize) ||
+    !Number.isSafeInteger(pieceCount) ||
+    !Number.isSafeInteger(pieceLength) ||
+    !Number.isSafeInteger(lastFileByte) ||
+    fileOffset < 0 ||
+    fileSize <= 0 ||
+    pieceCount <= 0 ||
+    pieceLength <= 0
+  ) {
+    return null;
+  }
+
+  const startPiece = Math.floor(fileOffset / pieceLength);
+  const endPiece = Math.min(
+    pieceCount - 1,
+    Math.floor(lastFileByte / pieceLength),
+  );
+
+  if (startPiece >= pieceCount || endPiece < startPiece) {
+    return null;
+  }
+
+  return { endPiece, startPiece };
+}
+
 function calculatePlaybackPieceRange({
   fileOffset,
   fileSize,
@@ -115,6 +150,19 @@ function calculatePlaybackPieceRange({
     endPiece,
     startPiece,
   };
+}
+
+function shouldPrefetchWatchFile({
+  complete,
+  consumerCount,
+  downloadActive,
+}) {
+  return Boolean(
+    !complete &&
+      !downloadActive &&
+      Number.isFinite(Number(consumerCount)) &&
+      Number(consumerCount) > 0,
+  );
 }
 
 function shouldRecoverStalledTransfer({
@@ -290,8 +338,10 @@ function addTorrentWithCancellation({
 module.exports = {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
+  calculateTorrentFilePieceRange,
   parseHttpByteRange,
   resetExpiredStalledTransferRecoveryBudget,
   resetTransferRecoveryState,
+  shouldPrefetchWatchFile,
   shouldRecoverStalledTransfer,
 };

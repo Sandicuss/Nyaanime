@@ -7,9 +7,11 @@ const require = createRequire(import.meta.url);
 const {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
+  calculateTorrentFilePieceRange,
   parseHttpByteRange,
   resetExpiredStalledTransferRecoveryBudget,
   resetTransferRecoveryState,
+  shouldPrefetchWatchFile,
   shouldRecoverStalledTransfer,
 } = require("../electron/watch-utils.cjs");
 
@@ -90,6 +92,70 @@ test("caps an open-ended playback request to the lookahead piece window", () => 
       endPiece: 35,
       startPiece: 20,
     },
+  );
+});
+
+test("maps a whole torrent file to its complete piece range", () => {
+  const mebibyte = 1024 * 1024;
+
+  assert.deepEqual(
+    calculateTorrentFilePieceRange({
+      fileOffset: 3 * mebibyte,
+      fileSize: 5 * mebibyte,
+      pieceCount: 20,
+      pieceLength: mebibyte,
+    }),
+    {
+      endPiece: 7,
+      startPiece: 3,
+    },
+  );
+  assert.deepEqual(
+    calculateTorrentFilePieceRange({
+      fileOffset: mebibyte / 2,
+      fileSize: 2 * mebibyte,
+      pieceCount: 20,
+      pieceLength: mebibyte,
+    }),
+    {
+      endPiece: 2,
+      startPiece: 0,
+    },
+  );
+});
+
+test("watch prefetch stays active independently of the player stream", () => {
+  assert.equal(
+    shouldPrefetchWatchFile({
+      complete: false,
+      consumerCount: 1,
+      downloadActive: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPrefetchWatchFile({
+      complete: true,
+      consumerCount: 1,
+      downloadActive: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPrefetchWatchFile({
+      complete: false,
+      consumerCount: 0,
+      downloadActive: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPrefetchWatchFile({
+      complete: false,
+      consumerCount: 1,
+      downloadActive: true,
+    }),
+    false,
   );
 });
 

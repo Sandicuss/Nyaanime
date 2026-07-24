@@ -403,13 +403,13 @@ function App() {
   async function handleStartDownload(
     magnet,
     folderPath,
-    fileIndex,
+    fileIndexes,
     torrentUrl,
   ) {
     return window.myAPI.startDownload(
       magnet,
       folderPath,
-      fileIndex,
+      fileIndexes,
       torrentUrl,
     );
   }

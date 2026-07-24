@@ -21,12 +21,12 @@ contextBridge.exposeInMainWorld('myAPI', {
     ipcRenderer.invoke('get-release-live-stats', releases, options),
   searchNyaaReleases: (queries, options = {}) =>
     ipcRenderer.invoke('search-nyaa-releases', queries, options),
-  startDownload: (magnet, folderPath, fileIndex, torrentUrl) =>
+  startDownload: (magnet, folderPath, fileIndexes, torrentUrl) =>
     ipcRenderer.invoke(
       'start-download',
       magnet,
       folderPath,
-      fileIndex,
+      fileIndexes,
       torrentUrl,
     ),
   pauseDownload: (infoHash) => ipcRenderer.invoke('pause-download', infoHash),

@@ -41,6 +41,22 @@ jobs:
       - name: Run checks
         run: npm run check
 
+      - name: Create one GitHub release before parallel uploads
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $packageVersion = (Get-Content package.json | ConvertFrom-Json).version
+          $releaseTag = "v$packageVersion"
+          gh release view $releaseTag --json id | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $releaseTag `
+              --target "${{ github.sha }}" `
+              --title $packageVersion `
+              --notes-file release-notes.md
+          }
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build and publish Windows installer
         run: npm run release
         env:
