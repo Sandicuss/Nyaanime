@@ -25,5 +25,4 @@ The repository owner or a collaborator will review each pull request and decide
 when it is ready to merge. Opening a pull request does not give someone
 permission to merge directly into `main`.
 
-Please be respectful, and do not include private credentials, personal data, or
-copyrighted media in issues, commits, or pull requests.
+Please be respectful, and do not include private credentials, personal data, commits, or pull requests.
