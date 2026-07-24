@@ -99,11 +99,20 @@ updater needs anonymously accessible GitHub Releases, so it will begin working
 for normal users after this repository is public. Never put a GitHub access
 token in the application.
 
+## Contributing
+
+Issues, suggestions, and pull requests are welcome. If you find a bug or have an
+idea, feel free to [open an issue](https://github.com/Sandicuss/Nyaanime/issues).
+If you would like to improve the code, open a pull request and it will be
+reviewed by the repository owner or a collaborator.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the suggested workflow.
+
 ## Legal
 
-NyaAnime does not host or supply media. Torrent availability is determined by
-third-party indexes and peers. Users are responsible for following the laws and
-copyright rules that apply to them.
+NyaAnime is a software tool and does not host or supply media. Use it
+responsibly and follow any laws that apply to you.
 
-The source code is currently all rights reserved. Choose an open-source license
-before accepting outside contributions or granting source redistribution rights.
+The source code is released under the very permissive
+[0BSD license](LICENSE). Anyone may use, copy, change, or distribute it for any
+purpose, with or without payment. The software is provided without warranty.

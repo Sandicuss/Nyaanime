@@ -1,0 +1,42 @@
+name: Bug report
+description: Tell us about something that is not working correctly.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time to report a problem.
+
+  - type: input
+    id: version
+    attributes:
+      label: NyaAnime version
+      description: You can find this in the release or installer name.
+      placeholder: "0.1.0"
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe what you expected and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the shortest steps that reproduce the problem.
+      placeholder: |
+        1. Search for ...
+        2. Open ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Anything else?
+      description: Add screenshots or other useful context. Do not include private information or copyrighted media.

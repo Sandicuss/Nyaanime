@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest an improvement or a new idea for NyaAnime.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for helping make NyaAnime better.
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to improve?
+      description: Explain the idea and what problem it would solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: approach
+    attributes:
+      label: Possible approach
+      description: If you have an implementation idea, describe it here.
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional context
+      description: Add anything else that would help explain the suggestion.
