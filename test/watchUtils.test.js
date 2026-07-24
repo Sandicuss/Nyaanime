@@ -8,6 +8,7 @@ const {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
   parseHttpByteRange,
+  shouldRecoverStalledTransfer,
 } = require("../electron/watch-utils.cjs");
 
 function createTorrentAddHarness() {
@@ -127,6 +128,57 @@ test("requires a positive safe integer file size", () => {
   ]) {
     assert.equal(parseHttpByteRange("bytes=0-", fileSize), null);
   }
+});
+
+test("stalled active transfers request bounded peer recovery", () => {
+  const baseContext = {
+    active: true,
+    complete: false,
+    lastProgressAt: 1_000,
+    lastRecoveryAt: 0,
+    maxRecoveryAttempts: 3,
+    now: 14_000,
+    recoveryAttempts: 0,
+    recoveryCooldownMs: 10_000,
+    stallAfterMs: 12_000,
+  };
+
+  assert.equal(shouldRecoverStalledTransfer(baseContext), true);
+  assert.equal(
+    shouldRecoverStalledTransfer({
+      ...baseContext,
+      now: 12_999,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRecoverStalledTransfer({
+      ...baseContext,
+      lastRecoveryAt: 10_000,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRecoverStalledTransfer({
+      ...baseContext,
+      recoveryAttempts: 3,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRecoverStalledTransfer({
+      ...baseContext,
+      active: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldRecoverStalledTransfer({
+      ...baseContext,
+      complete: true,
+    }),
+    false,
+  );
 });
 
 test("cancel destroys the immediate torrent once and ignores late readiness", async () => {

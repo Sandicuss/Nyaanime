@@ -117,6 +117,36 @@ function calculatePlaybackPieceRange({
   };
 }
 
+function shouldRecoverStalledTransfer({
+  active,
+  complete,
+  lastProgressAt,
+  lastRecoveryAt,
+  maxRecoveryAttempts,
+  now,
+  recoveryAttempts,
+  recoveryCooldownMs,
+  stallAfterMs,
+}) {
+  const numericNow = Number(now);
+  const numericLastProgressAt = Number(lastProgressAt);
+  const numericLastRecoveryAt = Number(lastRecoveryAt);
+  const numericAttempts = Number(recoveryAttempts);
+  const numericMaxAttempts = Number(maxRecoveryAttempts);
+  const numericCooldown = Number(recoveryCooldownMs);
+  const numericStallAfter = Number(stallAfterMs);
+
+  return Boolean(
+    active &&
+      !complete &&
+      Number.isFinite(numericNow) &&
+      Number.isFinite(numericLastProgressAt) &&
+      numericNow - numericLastProgressAt >= numericStallAfter &&
+      numericNow - numericLastRecoveryAt >= numericCooldown &&
+      numericAttempts < numericMaxAttempts,
+  );
+}
+
 function addTorrentWithCancellation({
   client,
   destroyTorrent,
@@ -214,4 +244,5 @@ module.exports = {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
   parseHttpByteRange,
+  shouldRecoverStalledTransfer,
 };

@@ -1,4 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  getLiveAvailabilityLabel,
+  getLiveSeederSortValue,
+} from "./releaseAvailability.js";
 import { getEpisodeTitleMatchPriority } from "./releaseMatching.js";
 import { getBatchReleases, getEpisodeReleases } from "./releases.js";
 
@@ -50,16 +54,6 @@ function formatReleaseDate(release) {
   return `${year}-${month}-${day} ${hours}:${minutes}`;
 }
 
-function getLiveSeederSortValue(release, liveStatsByReleaseKey) {
-  const liveStats = liveStatsByReleaseKey[getReleaseKey(release)];
-
-  if (!liveStats || !liveStats.ok) {
-    return release.seeders ?? -1;
-  }
-
-  return liveStats.liveSeeders ?? 0;
-}
-
 function sortReleases(releases, liveStatsByReleaseKey) {
   return [...releases].sort((a, b) => {
     const episodeMatchDifference =
@@ -73,8 +67,12 @@ function sortReleases(releases, liveStatsByReleaseKey) {
     }
 
     const liveSeederDifference =
-      getLiveSeederSortValue(b, liveStatsByReleaseKey) -
-      getLiveSeederSortValue(a, liveStatsByReleaseKey);
+      getLiveSeederSortValue(
+        liveStatsByReleaseKey[getReleaseKey(b)],
+      ) -
+      getLiveSeederSortValue(
+        liveStatsByReleaseKey[getReleaseKey(a)],
+      );
 
     if (liveSeederDifference !== 0) {
       return liveSeederDifference;
@@ -95,25 +93,8 @@ function ReleaseCard({
   selected,
   selectionMode,
 }) {
-  const reportedSeeders =
-    Number(release.seeders) > 0 ? release.seeders : "Checking";
-  const reportedLeechers = Number.isFinite(Number(release.leechers))
-    ? release.leechers
-    : "Checking";
-  const seeders = liveStats
-    ? liveStats.ok
-      ? liveStats.liveSeeders
-      : Number(release.seeders) > 0
-        ? release.seeders
-        : liveStats.retrying
-          ? "Retrying"
-          : "Not verified"
-    : reportedSeeders;
-  const leechers = liveStats
-    ? liveStats.ok
-      ? liveStats.liveLeechers
-      : reportedLeechers
-    : reportedLeechers;
+  const seeders = getLiveAvailabilityLabel(liveStats, "liveSeeders");
+  const leechers = getLiveAvailabilityLabel(liveStats, "liveLeechers");
 
   return (
     <button
@@ -148,11 +129,11 @@ function ReleaseCard({
           {formatReleaseDate(release)}
         </span>
         <span>
-          <b>Seeders</b>
+          <b>Live seeders</b>
           {seeders}
         </span>
         <span>
-          <b>Leechers</b>
+          <b>Live leechers</b>
           {leechers}
         </span>
         <span>

@@ -4,10 +4,33 @@ import { test } from "node:test";
 
 const require = createRequire(import.meta.url);
 const {
+  createVerifiedLiveStats,
   decodeXmlEntities,
   parseNyaaRss,
   parseSizeBytes,
 } = require("../electron/release-utils.cjs");
+
+test("creates live availability using tracker counts only", () => {
+  assert.deepEqual(
+    createVerifiedLiveStats(
+      {
+        leechers: 2,
+        seeders: 7,
+      },
+      1234,
+    ),
+    {
+      checkedAt: 1234,
+      liveLeechers: 2,
+      liveSeeders: 7,
+    },
+  );
+  assert.deepEqual(createVerifiedLiveStats({}, 1234), {
+    checkedAt: 1234,
+    liveLeechers: 0,
+    liveSeeders: 0,
+  });
+});
 
 test("parses Nyaa RSS items into safe torrent releases", () => {
   const infoHash = "0123456789abcdef0123456789abcdef01234567";

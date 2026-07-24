@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { formatBytes, formatSpeed } from "./downloads.js";
 import {
+  formatMediaTime,
+  getRelativeSeekTime,
+  getTimelinePreview,
+} from "./playerControls.js";
+import {
   createSubtitleAlignmentCoordinator,
+  getSubtitlePrefetchBufferedEnd,
   getSubtitlePrefetchSegmentStarts,
   getSubtitleSegmentStart,
   getSubtitleSelectionAfterScan,
@@ -189,10 +195,12 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
     ? `Episode ${episodeNumber}`
     : `${episode?.type ?? "Entry"} ${episodeNumber}`;
   const episodeTitle = `${entryTitle} - ${entryLabel}`;
+  const playerShellRef = useRef(null);
   const videoRef = useRef(null);
   const embeddedTextTrackRef = useRef(null);
   const loadedSubtitleCuesRef = useRef(new Set());
   const loadedSubtitleSegmentsRef = useRef(new Set());
+  const subtitleSegmentRetryAtRef = useRef(new Map());
   const subtitleRequestsRef = useRef(new Map());
   const subtitleGenerationRef = useRef(0);
   const backgroundSubtitleRequestRef = useRef(null);
@@ -227,6 +235,12 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
   const [subtitleTrackReady, setSubtitleTrackReady] = useState(false);
   const [subtitleBuffering, setSubtitleBuffering] = useState(false);
   const [videoDuration, setVideoDuration] = useState(0);
+  const [currentPlaybackTime, setCurrentPlaybackTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [playerMuted, setPlayerMuted] = useState(false);
+  const [playerVolume, setPlayerVolume] = useState(1);
+  const [timelinePreview, setTimelinePreview] = useState(null);
   const [videoBufferHealthy, setVideoBufferHealthy] = useState(false);
   const [watchFileComplete, setWatchFileComplete] = useState(false);
   const [saveFileLoading, setSaveFileLoading] = useState(false);
@@ -270,6 +284,9 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       setSubtitleTrackReady(false);
       setSubtitleBuffering(false);
       setVideoDuration(0);
+      setCurrentPlaybackTime(0);
+      setIsPlaying(false);
+      setTimelinePreview(null);
       setVideoBufferHealthy(false);
       setWatchFileComplete(false);
       setSaveFileLoading(false);
@@ -426,6 +443,21 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       }
     });
   }, [watchSession?.sessionId]);
+
+  useEffect(() => {
+    function handleFullscreenChange() {
+      setIsFullscreen(document.fullscreenElement === playerShellRef.current);
+    }
+
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+
+    return () => {
+      document.removeEventListener(
+        "fullscreenchange",
+        handleFullscreenChange,
+      );
+    };
+  }, []);
 
   useEffect(() => {
     const sessionId = watchSession?.sessionId;
@@ -624,7 +656,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       if (
         !video ||
         video.seeking ||
-        getBufferedSecondsAhead(video) < 12
+        (!watchFileComplete && getBufferedSecondsAhead(video) < 12)
       ) {
         return { canceled: true, ready: false };
       }
@@ -836,6 +868,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
     subtitleGenerationRef.current += 1;
     loadedSubtitleCuesRef.current.clear();
     loadedSubtitleSegmentsRef.current.clear();
+    subtitleSegmentRetryAtRef.current.clear();
     subtitleRequestsRef.current.clear();
     cancelBackgroundSubtitleWorkRef.current?.();
     seekInProgressRef.current = false;
@@ -919,6 +952,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       return;
     }
 
+    setCurrentPlaybackTime(video.currentTime);
     const bufferedSecondsAhead = getBufferedSecondsAhead(video);
 
     if (bufferedSecondsAhead >= 12 && !videoBufferHealthy) {
@@ -933,8 +967,54 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
     }
 
     const segmentDuration = watchSession?.subtitleSegmentDuration ?? 20;
+    const currentSegmentStart = getSubtitleSegmentStart(
+      video.currentTime,
+      segmentDuration,
+    );
+    const currentSegmentKey =
+      `${selectedSubtitle.id}:${currentSegmentStart}`;
 
-    if (bufferedSecondsAhead < 12) {
+    if (!loadedSubtitleSegmentsRef.current.has(currentSegmentKey)) {
+      if (!subtitleSegmentRetryAtRef.current.has(currentSegmentKey)) {
+        const alignment = beginEmbeddedSubtitleAlignment(
+          video.currentTime,
+          { shouldResume: viewerPlaybackIntentRef.current },
+        );
+
+        subtitleSegmentRetryAtRef.current.set(
+          currentSegmentKey,
+          alignment,
+        );
+        completeEmbeddedSubtitleAlignment(
+          alignment,
+          video.currentTime,
+        ).then((ready) => {
+          if (
+            subtitleSegmentRetryAtRef.current.get(currentSegmentKey) !==
+            alignment
+          ) {
+            return;
+          }
+
+          if (ready) {
+            subtitleSegmentRetryAtRef.current.delete(currentSegmentKey);
+          } else {
+            window.setTimeout(() => {
+              if (
+                subtitleSegmentRetryAtRef.current.get(currentSegmentKey) ===
+                alignment
+              ) {
+                subtitleSegmentRetryAtRef.current.delete(currentSegmentKey);
+              }
+            }, 5000);
+          }
+        });
+      }
+
+      return;
+    }
+
+    if (!watchFileComplete && bufferedSecondsAhead < 12) {
       cancelBackgroundSubtitleWork();
       return;
     }
@@ -949,7 +1029,13 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
 
     const duration =
       videoDuration || watchSession?.mediaDuration || video.duration;
-    const bufferedEnd = video.currentTime + bufferedSecondsAhead;
+    const bufferedEnd = getSubtitlePrefetchBufferedEnd({
+      browserBufferedEnd: video.currentTime + bufferedSecondsAhead,
+      currentTime: video.currentTime,
+      fileComplete: watchFileComplete,
+      mediaDuration: duration,
+      segmentDuration,
+    });
     const prefetchSegmentStarts = getSubtitlePrefetchSegmentStarts({
       bufferedEnd,
       currentTime: video.currentTime,
@@ -1036,7 +1122,12 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
 
   function handlePlaybackStarted(event) {
     viewerPlaybackIntentRef.current = true;
+    setIsPlaying(true);
     setPlaybackMessage("");
+
+    if (document.activeElement === document.body) {
+      playerShellRef.current?.focus({ preventScroll: true });
+    }
 
     if (
       subtitleAlignmentCoordinator.isBlocking() &&
@@ -1051,6 +1142,8 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
   }
 
   function handlePlaybackPaused() {
+    setIsPlaying(false);
+
     if (internalPauseRef.current) {
       internalPauseRef.current = false;
       return;
@@ -1062,6 +1155,132 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
   function updateVideoBufferHealth(video) {
     if (getBufferedSecondsAhead(video) >= 12) {
       setVideoBufferHealthy(true);
+    }
+  }
+
+  function getPlayableDuration() {
+    const video = videoRef.current;
+    const duration =
+      videoDuration || watchSession?.mediaDuration || video?.duration;
+
+    return Number.isFinite(duration) && duration > 0 ? duration : 0;
+  }
+
+  function seekToTime(nextTime) {
+    const video = videoRef.current;
+
+    if (!video) {
+      return;
+    }
+
+    const targetTime = getRelativeSeekTime(
+      nextTime,
+      0,
+      getPlayableDuration(),
+    );
+
+    video.currentTime = targetTime;
+    setCurrentPlaybackTime(targetTime);
+  }
+
+  function seekBy(offsetSeconds) {
+    const video = videoRef.current;
+
+    if (!video) {
+      return;
+    }
+
+    seekToTime(
+      getRelativeSeekTime(
+        video.currentTime,
+        offsetSeconds,
+        getPlayableDuration(),
+      ),
+    );
+  }
+
+  function togglePlayback() {
+    const video = videoRef.current;
+
+    playerShellRef.current?.focus({ preventScroll: true });
+
+    if (!video) {
+      return;
+    }
+
+    if (video.paused || video.ended) {
+      viewerPlaybackIntentRef.current = true;
+      video.play().catch(() => {
+        setPlaybackMessage(
+          "Playback could not start. Press Play to try again.",
+        );
+      });
+    } else {
+      video.pause();
+    }
+  }
+
+  function handlePlayerKeyDown(event) {
+    if (
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.target?.classList?.contains("player-volume")
+    ) {
+      return;
+    }
+
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      seekBy(event.key === "ArrowLeft" ? -5 : 5);
+    }
+  }
+
+  function handleTimelinePointerMove(event) {
+    const bounds = event.currentTarget.getBoundingClientRect();
+
+    setTimelinePreview(
+      getTimelinePreview({
+        clientX: event.clientX,
+        duration: getPlayableDuration(),
+        left: bounds.left,
+        width: bounds.width,
+      }),
+    );
+  }
+
+  function handleVolumeChange(event) {
+    const video = videoRef.current;
+    const nextVolume = Number(event.target.value);
+
+    if (!video || !Number.isFinite(nextVolume)) {
+      return;
+    }
+
+    video.volume = nextVolume;
+
+    if (nextVolume > 0 && video.muted) {
+      video.muted = false;
+    }
+  }
+
+  function toggleMuted() {
+    const video = videoRef.current;
+
+    if (video) {
+      video.muted = !video.muted;
+    }
+  }
+
+  async function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement === playerShellRef.current) {
+        await document.exitFullscreen();
+      } else {
+        await playerShellRef.current?.requestFullscreen();
+      }
+    } catch {
+      setPlaybackMessage("Full screen is not available.");
     }
   }
 
@@ -1129,6 +1348,22 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
     setRetryCount((currentCount) => currentCount + 1);
   }
 
+  const playableDuration =
+    videoDuration || watchSession?.mediaDuration || 0;
+  const normalizedPlayableDuration =
+    Number.isFinite(playableDuration) && playableDuration > 0
+      ? playableDuration
+      : 0;
+  const timelineProgress = normalizedPlayableDuration
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          (currentPlaybackTime / normalizedPlayableDuration) * 100,
+        ),
+      )
+    : 0;
+
   return (
     <main className="watch-page">
       <header className="watch-header">
@@ -1143,11 +1378,16 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
         </div>
       </header>
 
-      <section className="player-shell">
+      <section
+        aria-label="Video player"
+        className="player-shell"
+        onKeyDown={handlePlayerKeyDown}
+        ref={playerShellRef}
+        tabIndex="0"
+      >
         {watchSession?.streamUrl && (
           <video
             className={videoClassName}
-            controls
             crossOrigin="anonymous"
             onCanPlay={(event) => {
               setPlayerState("ready");
@@ -1160,6 +1400,15 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
                 setVideoDuration(duration);
               }
             }}
+            onClick={togglePlayback}
+            onDurationChange={(event) => {
+              const duration = event.currentTarget.duration;
+
+              if (Number.isFinite(duration) && duration > 0) {
+                setVideoDuration(duration);
+              }
+            }}
+            onEnded={() => setIsPlaying(false)}
             onError={() => {
               setError("This video could not be played in the built-in player.");
               setPlayerState("error");
@@ -1174,6 +1423,10 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
             onSeeked={handleSeeked}
             onSeeking={handleSeeking}
             onTimeUpdate={handleTimeUpdate}
+            onVolumeChange={(event) => {
+              setPlayerMuted(event.currentTarget.muted);
+              setPlayerVolume(event.currentTarget.volume);
+            }}
             onWaiting={() => {
               setPlayerState("buffering");
               cancelBackgroundSubtitleWork();
@@ -1199,6 +1452,87 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
               />
             )}
           </video>
+        )}
+
+        {videoSourceReady && (
+          <div className="custom-player-controls">
+            <div
+              className="player-timeline-wrap"
+              onPointerLeave={() => setTimelinePreview(null)}
+              onPointerMove={handleTimelinePointerMove}
+            >
+              {timelinePreview && (
+                <output
+                  className="player-timeline-tooltip"
+                  style={{
+                    left: `${
+                      Math.min(97, Math.max(3, timelinePreview.percent))
+                    }%`,
+                  }}
+                >
+                  {formatMediaTime(timelinePreview.time)}
+                </output>
+              )}
+              <input
+                aria-label="Video timeline"
+                aria-valuetext={
+                  `${formatMediaTime(currentPlaybackTime)} of ` +
+                  formatMediaTime(normalizedPlayableDuration)
+                }
+                className="player-timeline"
+                disabled={!normalizedPlayableDuration}
+                max={normalizedPlayableDuration || 0.1}
+                min="0"
+                onChange={(event) => seekToTime(Number(event.target.value))}
+                step="0.1"
+                style={{ "--timeline-progress": `${timelineProgress}%` }}
+                type="range"
+                value={Math.min(
+                  currentPlaybackTime,
+                  normalizedPlayableDuration || 0,
+                )}
+              />
+            </div>
+
+            <div className="player-control-row">
+              <button
+                className="player-control-button"
+                onClick={togglePlayback}
+                type="button"
+              >
+                {isPlaying ? "Pause" : "Play"}
+              </button>
+              <span className="player-time-readout">
+                {formatMediaTime(currentPlaybackTime)} /{" "}
+                {formatMediaTime(normalizedPlayableDuration)}
+              </span>
+              <button
+                className="player-control-button"
+                onClick={toggleMuted}
+                type="button"
+              >
+                {playerMuted || playerVolume === 0 ? "Unmute" : "Mute"}
+              </button>
+              <input
+                aria-label="Volume"
+                className="player-volume"
+                max="1"
+                min="0"
+                onChange={handleVolumeChange}
+                step="0.05"
+                type="range"
+                value={playerMuted ? 0 : playerVolume}
+              />
+              <span className="player-control-spacer" />
+              <button
+                className="player-control-button"
+                onClick={toggleFullscreen}
+                type="button"
+              >
+                {isFullscreen ? "Exit full screen" : "Full screen"}
+              </button>
+            </div>
+          </div>
         )}
 
         {!playbackUnlocked && !error && !subtitleUnavailable && (

@@ -1,11 +1,10 @@
-# NyaAnime 0.1.0
+# NyaAnime 0.1.1
 
-The first installable Windows release.
+This release improves playback reliability and torrent selection.
 
-- Stream anime torrents or download selected files.
-- View download percentage, speed, peers, and playback torrent statistics.
-- Search AniList and fall back to AniZip and Nyaa when normal mappings fail.
-- Refresh torrent results for an episode.
-- Customize subtitles and extract supported embedded subtitle tracks.
-- Receive optional future update prompts with release notes.
-- Enjoy the larger cat app icon and the Sonic search animation.
+- Keep embedded subtitles working throughout fully downloaded videos.
+- Recover missing subtitle segments instead of silently losing captions.
+- Hover over the video timeline to see the exact timestamp.
+- Use the Left and Right arrow keys to seek by five seconds.
+- Choose releases using verified live tracker availability only.
+- Automatically refresh tracker and DHT discovery when a transfer stalls.

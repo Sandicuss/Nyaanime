@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   createSubtitleAlignmentCoordinator,
+  getSubtitlePrefetchBufferedEnd,
   getSubtitlePrefetchSegmentStarts,
   getSubtitleSegmentStart,
   getSubtitleSelectionAfterScan,
@@ -92,6 +93,37 @@ test("subtitle prefetch candidates stay inside the playable buffer", () => {
       segmentDuration: 10,
     }),
     [10, 20],
+  );
+});
+
+test("completed files prefetch from disk beyond the browser buffer", () => {
+  const bufferedEnd = getSubtitlePrefetchBufferedEnd({
+    browserBufferedEnd: 34.6,
+    currentTime: 30,
+    fileComplete: true,
+    mediaDuration: 100,
+    segmentDuration: 10,
+  });
+
+  assert.equal(bufferedEnd, 60);
+  assert.deepEqual(
+    getSubtitlePrefetchSegmentStarts({
+      bufferedEnd,
+      currentTime: 30,
+      mediaDuration: 100,
+      segmentDuration: 10,
+    }),
+    [30, 40, 50],
+  );
+  assert.equal(
+    getSubtitlePrefetchBufferedEnd({
+      browserBufferedEnd: 34.6,
+      currentTime: 30,
+      fileComplete: false,
+      mediaDuration: 100,
+      segmentDuration: 10,
+    }),
+    34.6,
   );
 });
 

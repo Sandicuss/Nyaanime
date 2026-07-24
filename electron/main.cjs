@@ -13,8 +13,12 @@ const {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
   parseHttpByteRange,
+  shouldRecoverStalledTransfer,
 } = require("./watch-utils.cjs");
-const { parseNyaaRss } = require("./release-utils.cjs");
+const {
+  createVerifiedLiveStats,
+  parseNyaaRss,
+} = require("./release-utils.cjs");
 const {
   getUpdateErrorMessage,
   normalizeReleaseNotes,
@@ -82,6 +86,9 @@ const WATCH_TORRENT_DESTROY_TIMEOUT_MILLISECONDS = 3 * 1000;
 const WATCH_PLAYBACK_LOOKAHEAD_BYTES = 16 * 1024 * 1024;
 const WATCH_PLAYBACK_PRIORITY = 100;
 const WATCH_PEER_REFRESH_INTERVAL_MILLISECONDS = 45 * 1000;
+const STALLED_TRANSFER_MILLISECONDS = 12 * 1000;
+const PEER_RECOVERY_COOLDOWN_MILLISECONDS = 20 * 1000;
+const MAX_PEER_RECOVERY_ATTEMPTS = 3;
 const LIVE_STATS_CACHE_MILLISECONDS = 2 * 60 * 1000;
 const LIVE_STATS_FAILURE_CACHE_MILLISECONDS = 5 * 1000;
 const METADATA_CACHE_MILLISECONDS = 10 * 60 * 1000;
@@ -442,15 +449,37 @@ function deselectDownloadContent(torrent, selectedFile) {
   }
 }
 
+function requestFreshTorrentPeers(torrent, numwant = 80) {
+  if (!torrent || torrent.destroyed) {
+    return;
+  }
+
+  try {
+    torrent.discovery?.tracker?.start?.();
+  } catch {
+    // This tracker may already be running or shutting down.
+  }
+
+  try {
+    torrent.discovery?.tracker?.update?.({ numwant });
+  } catch {
+    // Other discovery mechanisms can still provide peers.
+  }
+
+  try {
+    torrent.discovery?._dhtAnnounce?.();
+  } catch {
+    // DHT may be disabled or temporarily unavailable.
+  }
+}
+
 function kickstartDownload(torrent) {
   if (!torrent || torrent.destroyed) {
     return;
   }
 
   torrent.resume();
-  torrent.discovery?.tracker?.start?.();
-  torrent.discovery?.tracker?.update?.({ numwant: 80 });
-  torrent.discovery?._dhtAnnounce?.();
+  requestFreshTorrentPeers(torrent);
 }
 
 function createUserDownloadStoragePolicy() {
@@ -754,6 +783,56 @@ function finalizeDownloadMonitor(progressMonitor, outcome) {
   return finalizationPromise;
 }
 
+function updateTransferProgressState(state, downloaded, now) {
+  const downloadedBytes = Math.max(0, Number(downloaded) || 0);
+
+  if (downloadedBytes > state.lastDownloadedBytes) {
+    state.lastProgressAt = now;
+    state.peerRecoveryAttempts = 0;
+  }
+
+  state.lastDownloadedBytes = downloadedBytes;
+}
+
+function maybeRecoverStalledDownload(progressMonitor) {
+  const torrent = progressMonitor.torrent;
+
+  if (!torrent || torrent.destroyed) {
+    return;
+  }
+
+  const selectedFile = progressMonitor.selectedFile;
+  const downloaded = selectedFile?.downloaded ?? torrent.downloaded;
+  const complete = selectedFile?.done ?? torrent.done;
+  const now = Date.now();
+
+  updateTransferProgressState(progressMonitor, downloaded, now);
+
+  if (
+    !shouldRecoverStalledTransfer({
+      active: progressMonitor.status === "downloading",
+      complete,
+      lastProgressAt: progressMonitor.lastProgressAt,
+      lastRecoveryAt: progressMonitor.lastPeerRecoveryAt,
+      maxRecoveryAttempts: MAX_PEER_RECOVERY_ATTEMPTS,
+      now,
+      recoveryAttempts: progressMonitor.peerRecoveryAttempts,
+      recoveryCooldownMs: PEER_RECOVERY_COOLDOWN_MILLISECONDS,
+      stallAfterMs: STALLED_TRANSFER_MILLISECONDS,
+    })
+  ) {
+    return;
+  }
+
+  progressMonitor.lastPeerRecoveryAt = now;
+  progressMonitor.peerRecoveryAttempts += 1;
+  torrent.resume();
+  requestFreshTorrentPeers(torrent, 150);
+  console.warn(
+    `Download stalled; refreshing peer discovery (${progressMonitor.peerRecoveryAttempts}/${MAX_PEER_RECOVERY_ATTEMPTS}) for ${torrent.infoHash}`,
+  );
+}
+
 function startDownloadProgressLogs(
   torrent,
   webContents,
@@ -790,8 +869,13 @@ function startDownloadProgressLogs(
     handleDone: null,
     handleError: null,
     interval: null,
+    lastDownloadedBytes:
+      selectedFile?.downloaded ?? torrent.downloaded ?? 0,
+    lastPeerRecoveryAt: 0,
+    lastProgressAt: Date.now(),
     magnetUri: options.magnetUri ?? torrent.magnetURI,
     message: options.message ?? "",
+    peerRecoveryAttempts: 0,
     queueOrder: options.queueOrder ?? null,
     selectedFile,
     settled: false,
@@ -850,6 +934,7 @@ function startDownloadProgressLogs(
   progressMonitor.reportProgress();
 
   progressMonitor.interval = setInterval(() => {
+    maybeRecoverStalledDownload(progressMonitor);
     progressMonitor.reportProgress();
   }, 1000);
   downloadLogIntervals.set(key, progressMonitor);
@@ -972,15 +1057,8 @@ async function getLiveReleaseStats(release, forceRefresh = false) {
           (a, b) => (b.seeders ?? 0) - (a.seeders ?? 0),
         )[0];
         const value = {
+          ...createVerifiedLiveStats(bestResult),
           infoHash,
-          liveLeechers: Math.max(
-            bestResult.leechers ?? 0,
-            release.leechers ?? 0,
-          ),
-          liveSeeders: Math.max(
-            bestResult.seeders ?? 0,
-            release.seeders ?? 0,
-          ),
           ok: true,
         };
 
@@ -2014,6 +2092,8 @@ function closeServer(server, sockets = new Set()) {
 }
 
 function sendWatchFileProgress(session) {
+  maybeRecoverStalledWatch(session);
+
   const payload = {
     complete: session.selectedFile.done,
     connectedSeeders: getConnectedSeederCount(session.torrent),
@@ -2442,23 +2522,89 @@ function cancelSupersededPlayerStreams(session) {
   session.playerStreams.clear();
 }
 
-function refreshWatchPeerDiscovery(session) {
+function refreshWatchPeerDiscovery(
+  session,
+  { force = false, numwant = 80 } = {},
+) {
   if (
+    !force &&
     Date.now() - session.lastPeerDiscoveryRefreshAt <
-    WATCH_PEER_REFRESH_INTERVAL_MILLISECONDS
+      WATCH_PEER_REFRESH_INTERVAL_MILLISECONDS
   ) {
     return;
   }
 
   session.lastPeerDiscoveryRefreshAt = Date.now();
+  requestFreshTorrentPeers(session.torrent, numwant);
+}
 
-  try {
-    session.torrent.discovery?.tracker?.start?.();
-    session.torrent.discovery?.tracker?.update?.({ numwant: 80 });
-    session.torrent.discovery?._dhtAnnounce?.();
-  } catch {
-    // Peer discovery may already be shutting down; streaming can continue.
+function maybeRecoverStalledWatch(session) {
+  const torrent = session.torrent;
+
+  if (!torrent || torrent.destroyed) {
+    return;
   }
+
+  const now = Date.now();
+
+  updateTransferProgressState(
+    session,
+    session.selectedFile.downloaded,
+    now,
+  );
+
+  if (
+    !shouldRecoverStalledTransfer({
+      active: session.playerStreams.size > 0 && session.leases.size > 0,
+      complete: session.selectedFile.done,
+      lastProgressAt: session.lastProgressAt,
+      lastRecoveryAt: session.lastPeerRecoveryAt,
+      maxRecoveryAttempts: MAX_PEER_RECOVERY_ATTEMPTS,
+      now,
+      recoveryAttempts: session.peerRecoveryAttempts,
+      recoveryCooldownMs: PEER_RECOVERY_COOLDOWN_MILLISECONDS,
+      stallAfterMs: STALLED_TRANSFER_MILLISECONDS,
+    })
+  ) {
+    return;
+  }
+
+  session.lastPeerRecoveryAt = now;
+  session.peerRecoveryAttempts += 1;
+  torrent.resume();
+
+  const activePlayerStream = Array.from(session.playerStreams).at(-1);
+
+  if (activePlayerStream) {
+    const pieceRange = calculatePlaybackPieceRange({
+      fileOffset: session.selectedFile.offset,
+      fileSize: session.selectedFile.length,
+      lookaheadBytes: WATCH_PLAYBACK_LOOKAHEAD_BYTES,
+      pieceCount: torrent.pieces?.length,
+      pieceLength: torrent.pieceLength,
+      requestedEnd: activePlayerStream.end,
+      start: activePlayerStream.start,
+    });
+
+    if (pieceRange) {
+      try {
+        torrent.critical(
+          pieceRange.startPiece,
+          Math.min(pieceRange.endPiece, pieceRange.startPiece + 7),
+        );
+      } catch {
+        // The active stream may have changed while recovery was running.
+      }
+    }
+  }
+
+  refreshWatchPeerDiscovery(session, {
+    force: true,
+    numwant: 150,
+  });
+  console.warn(
+    `Playback stalled; refreshing peer discovery (${session.peerRecoveryAttempts}/${MAX_PEER_RECOVERY_ATTEMPTS}) for ${torrent.infoHash}`,
+  );
 }
 
 function clearPlaybackLookahead(session) {
@@ -3475,13 +3621,17 @@ async function createWatchSession(
     fileSize: selectedFile.length,
     idleCleanupTimer: null,
     leases: new Map(),
+    lastDownloadedBytes: selectedFile.downloaded ?? 0,
+    lastPeerRecoveryAt: 0,
     lastPeerDiscoveryRefreshAt: 0,
+    lastProgressAt: Date.now(),
     mediaDuration: null,
     mediaProbeController: null,
     origin: null,
     ownsTorrent: resource.ownsTorrent,
     playbackSelection: null,
     playerStreams: new Set(),
+    peerRecoveryAttempts: 0,
     resource,
     savePromise: null,
     savedFilePath: null,
@@ -4983,6 +5133,11 @@ ipcMain.handle("resume-download", (event, infoHash) => {
 
   try {
     monitor.webContents = event.sender;
+    monitor.lastDownloadedBytes =
+      monitor.selectedFile?.downloaded ?? monitor.torrent.downloaded ?? 0;
+    monitor.lastPeerRecoveryAt = 0;
+    monitor.lastProgressAt = Date.now();
+    monitor.peerRecoveryAttempts = 0;
     selectDownloadContent(monitor.torrent, monitor.selectedFile);
     kickstartDownload(monitor.torrent);
     monitor.reportProgress("downloading", {

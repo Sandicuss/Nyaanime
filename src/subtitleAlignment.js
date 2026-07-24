@@ -90,6 +90,37 @@ export function getSubtitlePrefetchSegmentStarts({
   return segmentStarts;
 }
 
+export function getSubtitlePrefetchBufferedEnd({
+  browserBufferedEnd,
+  currentTime,
+  fileComplete,
+  mediaDuration,
+  segmentCount = 3,
+  segmentDuration,
+}) {
+  if (!fileComplete) {
+    return Number(browserBufferedEnd);
+  }
+
+  const duration = Number(segmentDuration);
+  const count = Math.max(0, Math.floor(Number(segmentCount)));
+
+  if (!Number.isFinite(duration) || duration <= 0 || count <= 0) {
+    return Number(browserBufferedEnd);
+  }
+
+  const currentSegmentStart = getSubtitleSegmentStart(
+    currentTime,
+    duration,
+  );
+  const desiredEnd = currentSegmentStart + duration * count;
+  const totalDuration = Number(mediaDuration);
+
+  return Number.isFinite(totalDuration) && totalDuration > 0
+    ? Math.min(totalDuration, desiredEnd)
+    : desiredEnd;
+}
+
 export function shouldResumeAfterSubtitleAlignment({
   completionStatus,
   viewerIntendsPlayback,

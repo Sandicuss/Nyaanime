@@ -90,6 +90,14 @@ function createMagnet(infoHash, title) {
   return `magnet:?${params.toString()}`;
 }
 
+function createVerifiedLiveStats(trackerResult, checkedAt = Date.now()) {
+  return {
+    checkedAt,
+    liveLeechers: parseInteger(trackerResult?.leechers) ?? 0,
+    liveSeeders: parseInteger(trackerResult?.seeders) ?? 0,
+  };
+}
+
 function parseNyaaRss(xml) {
   const itemMatches = String(xml ?? "").match(/<item(?:\s[^>]*)?>[\s\S]*?<\/item>/gi);
 
@@ -136,6 +144,7 @@ function parseNyaaRss(xml) {
 }
 
 module.exports = {
+  createVerifiedLiveStats,
   decodeXmlEntities,
   parseNyaaRss,
   parseSizeBytes,
