@@ -8,6 +8,8 @@ const {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
   parseHttpByteRange,
+  resetExpiredStalledTransferRecoveryBudget,
+  resetTransferRecoveryState,
   shouldRecoverStalledTransfer,
 } = require("../electron/watch-utils.cjs");
 
@@ -179,6 +181,52 @@ test("stalled active transfers request bounded peer recovery", () => {
     }),
     false,
   );
+});
+
+test("foreground recovery resets stalled transfer retry state", () => {
+  const state = {
+    lastDownloadedBytes: 50,
+    lastPeerRecoveryAt: 10_000,
+    lastProgressAt: 5_000,
+    peerRecoveryAttempts: 3,
+  };
+
+  assert.equal(
+    resetTransferRecoveryState(state, 75, 20_000),
+    state,
+  );
+  assert.deepEqual(state, {
+    lastDownloadedBytes: 75,
+    lastPeerRecoveryAt: 0,
+    lastProgressAt: 20_000,
+    peerRecoveryAttempts: 0,
+  });
+});
+
+test("stalled transfer recovery receives a fresh retry budget later", () => {
+  const state = {
+    lastPeerRecoveryAt: 10_000,
+    peerRecoveryAttempts: 3,
+  };
+  const options = {
+    maxRecoveryAttempts: 3,
+    now: 69_999,
+    recoveryResetMs: 60_000,
+  };
+
+  assert.equal(
+    resetExpiredStalledTransferRecoveryBudget(state, options),
+    false,
+  );
+  assert.equal(state.peerRecoveryAttempts, 3);
+  assert.equal(
+    resetExpiredStalledTransferRecoveryBudget(state, {
+      ...options,
+      now: 70_000,
+    }),
+    true,
+  );
+  assert.equal(state.peerRecoveryAttempts, 0);
 });
 
 test("cancel destroys the immediate torrent once and ignores late readiness", async () => {

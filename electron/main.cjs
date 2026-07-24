@@ -13,6 +13,8 @@ const {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
   parseHttpByteRange,
+  resetExpiredStalledTransferRecoveryBudget,
+  resetTransferRecoveryState,
   shouldRecoverStalledTransfer,
 } = require("./watch-utils.cjs");
 const {
@@ -63,6 +65,7 @@ const queuedDownloads = [];
 let activeDownloadJob = null;
 let activeLiveStatsRequests = 0;
 let downloadSpeedLimitBytesPerSecond = -1;
+let lastWindowActivationRecoveryAt = 0;
 let nextDownloadQueueOrder = 0;
 let isQuittingAfterCleanup = false;
 let nextWatchSessionSerial = 0;
@@ -88,7 +91,9 @@ const WATCH_PLAYBACK_PRIORITY = 100;
 const WATCH_PEER_REFRESH_INTERVAL_MILLISECONDS = 45 * 1000;
 const STALLED_TRANSFER_MILLISECONDS = 12 * 1000;
 const PEER_RECOVERY_COOLDOWN_MILLISECONDS = 20 * 1000;
+const PEER_RECOVERY_BUDGET_RESET_MILLISECONDS = 2 * 60 * 1000;
 const MAX_PEER_RECOVERY_ATTEMPTS = 3;
+const WINDOW_ACTIVATION_RECOVERY_COOLDOWN_MILLISECONDS = 1000;
 const LIVE_STATS_CACHE_MILLISECONDS = 2 * 60 * 1000;
 const LIVE_STATS_FAILURE_CACHE_MILLISECONDS = 5 * 1000;
 const METADATA_CACHE_MILLISECONDS = 10 * 60 * 1000;
@@ -807,6 +812,11 @@ function maybeRecoverStalledDownload(progressMonitor) {
   const now = Date.now();
 
   updateTransferProgressState(progressMonitor, downloaded, now);
+  resetExpiredStalledTransferRecoveryBudget(progressMonitor, {
+    maxRecoveryAttempts: MAX_PEER_RECOVERY_ATTEMPTS,
+    now,
+    recoveryResetMs: PEER_RECOVERY_BUDGET_RESET_MILLISECONDS,
+  });
 
   if (
     !shouldRecoverStalledTransfer({
@@ -1108,6 +1118,7 @@ function createWindow() {
     },
 
     webPreferences: {
+      backgroundThrottling: false,
       preload: `${__dirname}/preload.cjs`,
       contextIsolation: true,
       nodeIntegration: false,
@@ -1115,6 +1126,9 @@ function createWindow() {
   });
 
   mainWindow.setMenuBarVisibility(false);
+  mainWindow.on("focus", recoverActiveTransfersAfterWindowActivation);
+  mainWindow.on("restore", recoverActiveTransfersAfterWindowActivation);
+  mainWindow.on("show", recoverActiveTransfersAfterWindowActivation);
 
   if (app.isPackaged) {
     mainWindow.loadFile(path.join(__dirname, "..", "dist", "index.html"));
@@ -2552,6 +2566,11 @@ function maybeRecoverStalledWatch(session) {
     session.selectedFile.downloaded,
     now,
   );
+  resetExpiredStalledTransferRecoveryBudget(session, {
+    maxRecoveryAttempts: MAX_PEER_RECOVERY_ATTEMPTS,
+    now,
+    recoveryResetMs: PEER_RECOVERY_BUDGET_RESET_MILLISECONDS,
+  });
 
   if (
     !shouldRecoverStalledTransfer({
@@ -2605,6 +2624,145 @@ function maybeRecoverStalledWatch(session) {
   console.warn(
     `Playback stalled; refreshing peer discovery (${session.peerRecoveryAttempts}/${MAX_PEER_RECOVERY_ATTEMPTS}) for ${torrent.infoHash}`,
   );
+}
+
+function prioritizeNextMissingPieces(torrent, selectedFile = null) {
+  if (
+    !torrent ||
+    torrent.destroyed ||
+    !Array.isArray(torrent.pieces) ||
+    torrent.pieces.length === 0 ||
+    !Number.isSafeInteger(torrent.pieceLength) ||
+    torrent.pieceLength <= 0
+  ) {
+    return;
+  }
+
+  const firstPiece = selectedFile
+    ? Math.max(0, Math.floor(selectedFile.offset / torrent.pieceLength))
+    : 0;
+  const lastPiece = selectedFile
+    ? Math.min(
+        torrent.pieces.length - 1,
+        Math.floor(
+          (selectedFile.offset + selectedFile.length - 1) /
+            torrent.pieceLength,
+        ),
+      )
+    : torrent.pieces.length - 1;
+  let nextMissingPiece = firstPiece;
+
+  while (
+    nextMissingPiece <= lastPiece &&
+    torrent.bitfield?.get?.(nextMissingPiece)
+  ) {
+    nextMissingPiece += 1;
+  }
+
+  if (nextMissingPiece > lastPiece) {
+    return;
+  }
+
+  try {
+    torrent.critical(
+      nextMissingPiece,
+      Math.min(lastPiece, nextMissingPiece + 7),
+    );
+  } catch {
+    // The torrent may have completed while the window was activating.
+  }
+}
+
+function recoverActiveTransfersAfterWindowActivation() {
+  const now = Date.now();
+
+  if (
+    now - lastWindowActivationRecoveryAt <
+    WINDOW_ACTIVATION_RECOVERY_COOLDOWN_MILLISECONDS
+  ) {
+    return;
+  }
+
+  lastWindowActivationRecoveryAt = now;
+  const refreshedTorrents = new Set();
+
+  for (const monitor of downloadLogIntervals.values()) {
+    const { selectedFile, torrent } = monitor;
+
+    if (
+      monitor.status !== "downloading" ||
+      monitor.settled ||
+      !torrent ||
+      torrent.destroyed ||
+      (selectedFile?.done ?? torrent.done)
+    ) {
+      continue;
+    }
+
+    resetTransferRecoveryState(
+      monitor,
+      selectedFile?.downloaded ?? torrent.downloaded,
+      now,
+    );
+    torrent.resume();
+    prioritizeNextMissingPieces(torrent, selectedFile);
+    refreshedTorrents.add(torrent);
+  }
+
+  for (const session of watchSessions.values()) {
+    const { selectedFile, torrent } = session;
+
+    if (
+      session.leases.size === 0 ||
+      !torrent ||
+      torrent.destroyed ||
+      selectedFile.done
+    ) {
+      continue;
+    }
+
+    resetTransferRecoveryState(session, selectedFile.downloaded, now);
+    torrent.resume();
+
+    const activePlayerStream = Array.from(session.playerStreams).at(-1);
+
+    if (activePlayerStream) {
+      selectPlaybackLookahead(
+        session,
+        activePlayerStream.start,
+        activePlayerStream.end,
+      );
+    } else if (session.playbackSelection) {
+      try {
+        torrent.critical(
+          session.playbackSelection.startPiece,
+          Math.min(
+            session.playbackSelection.endPiece,
+            session.playbackSelection.startPiece + 7,
+          ),
+        );
+      } catch {
+        // The previous playback selection may have just completed.
+      }
+    }
+
+    refreshedTorrents.add(torrent);
+  }
+
+  for (const torrent of refreshedTorrents) {
+    requestFreshTorrentPeers(torrent, 150);
+  }
+
+  if (
+    refreshedTorrents.size > 0 &&
+    mainWindow &&
+    !mainWindow.isDestroyed()
+  ) {
+    mainWindow.webContents.send("app-foregrounded");
+    console.log(
+      `Window activated; refreshed ${refreshedTorrents.size} active torrent connection(s).`,
+    );
+  }
 }
 
 function clearPlaybackLookahead(session) {
@@ -5133,11 +5291,12 @@ ipcMain.handle("resume-download", (event, infoHash) => {
 
   try {
     monitor.webContents = event.sender;
-    monitor.lastDownloadedBytes =
-      monitor.selectedFile?.downloaded ?? monitor.torrent.downloaded ?? 0;
-    monitor.lastPeerRecoveryAt = 0;
-    monitor.lastProgressAt = Date.now();
-    monitor.peerRecoveryAttempts = 0;
+    resetTransferRecoveryState(
+      monitor,
+      monitor.selectedFile?.downloaded ??
+        monitor.torrent.downloaded ??
+        0,
+    );
     selectDownloadContent(monitor.torrent, monitor.selectedFile);
     kickstartDownload(monitor.torrent);
     monitor.reportProgress("downloading", {

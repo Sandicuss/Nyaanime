@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  getLiveAvailabilityLabel,
-  getLiveSeederSortValue,
+  compareReleaseSeeders,
+  getReportedAvailability,
 } from "./releaseAvailability.js";
 import { getEpisodeTitleMatchPriority } from "./releaseMatching.js";
 import { getBatchReleases, getEpisodeReleases } from "./releases.js";
@@ -54,8 +54,14 @@ function formatReleaseDate(release) {
   return `${year}-${month}-${day} ${hours}:${minutes}`;
 }
 
-function sortReleases(releases, liveStatsByReleaseKey) {
+function sortReleases(releases) {
   return [...releases].sort((a, b) => {
+    const reportedSeederDifference = compareReleaseSeeders(a, b);
+
+    if (reportedSeederDifference !== 0) {
+      return reportedSeederDifference;
+    }
+
     const episodeMatchDifference =
       (b.releaseMatchPriority ??
         getEpisodeTitleMatchPriority(b.episodeTitleMatch)) -
@@ -64,18 +70,6 @@ function sortReleases(releases, liveStatsByReleaseKey) {
 
     if (episodeMatchDifference !== 0) {
       return episodeMatchDifference;
-    }
-
-    const liveSeederDifference =
-      getLiveSeederSortValue(
-        liveStatsByReleaseKey[getReleaseKey(b)],
-      ) -
-      getLiveSeederSortValue(
-        liveStatsByReleaseKey[getReleaseKey(a)],
-      );
-
-    if (liveSeederDifference !== 0) {
-      return liveSeederDifference;
     }
 
     return (
@@ -87,14 +81,13 @@ function sortReleases(releases, liveStatsByReleaseKey) {
 
 function ReleaseCard({
   episode,
-  liveStats,
   onSelectRelease,
   release,
   selected,
   selectionMode,
 }) {
-  const seeders = getLiveAvailabilityLabel(liveStats, "liveSeeders");
-  const leechers = getLiveAvailabilityLabel(liveStats, "liveLeechers");
+  const seeders = getReportedAvailability(release, "seeders");
+  const leechers = getReportedAvailability(release, "leechers");
 
   return (
     <button
@@ -129,11 +122,11 @@ function ReleaseCard({
           {formatReleaseDate(release)}
         </span>
         <span>
-          <b>Live seeders</b>
+          <b>Seeders</b>
           {seeders}
         </span>
         <span>
-          <b>Live leechers</b>
+          <b>Leechers</b>
           {leechers}
         </span>
         <span>
@@ -159,12 +152,10 @@ function EpisodeReleases({
   const [batchReleases, setBatchReleases] = useState([]);
   const [batchStatus, setBatchStatus] = useState("idle");
   const [batchError, setBatchError] = useState(null);
-  const [liveStatsByReleaseKey, setLiveStatsByReleaseKey] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [refreshGeneration, setRefreshGeneration] = useState(0);
   const completedRefreshGenerationRef = useRef(0);
-  const completedLiveStatsRefreshGenerationRef = useRef(0);
   const selectedReleaseKeyRef = useRef(selectedReleaseKey);
 
   useEffect(() => {
@@ -183,7 +174,6 @@ function EpisodeReleases({
         setBatchError(null);
         setBatchReleases([]);
         setBatchStatus(forceRefresh ? "loading" : "idle");
-        setLiveStatsByReleaseKey({});
 
         const results = await getEpisodeReleases({
           absoluteEpisodeNumber: episode.absoluteEpisodeNumber,
@@ -197,18 +187,19 @@ function EpisodeReleases({
           seasonNumber: episode.seasonNumber,
           signal: controller.signal,
         });
+        const sortedResults = sortReleases(results);
 
-        setReleases(results);
+        setReleases(sortedResults);
 
         if (
           selectionMode &&
-          results.length > 0 &&
+          sortedResults.length > 0 &&
           !selectedReleaseKeyRef.current
         ) {
-          onChooseRelease(results[0], episode);
+          onChooseRelease(sortedResults[0], episode);
         }
 
-        if (forceRefresh || results.length === 0) {
+        if (forceRefresh || sortedResults.length === 0) {
           if (!anidbAnimeId) {
             setBatchStatus("loaded");
             return;
@@ -259,112 +250,6 @@ function EpisodeReleases({
     refreshGeneration,
     selectionMode,
   ]);
-
-  useEffect(() => {
-    let canceled = false;
-    let retryTimer = null;
-    const releasesToCheck = [...releases, ...batchReleases];
-    const forceRefresh =
-      refreshGeneration > completedLiveStatsRefreshGenerationRef.current;
-
-    async function loadLiveStats(targetReleases = releasesToCheck, attempt = 0) {
-      if (targetReleases.length === 0) {
-        return;
-      }
-
-      if (!window.myAPI?.getReleaseLiveStats) {
-        setLiveStatsByReleaseKey((currentStats) => {
-          const nextStats = { ...currentStats };
-
-          for (const release of targetReleases) {
-            nextStats[getReleaseKey(release)] = {
-              key: getReleaseKey(release),
-              ok: false,
-            };
-          }
-
-          return nextStats;
-        });
-        completedLiveStatsRefreshGenerationRef.current = refreshGeneration;
-        return;
-      }
-
-      try {
-        const results = await window.myAPI.getReleaseLiveStats(
-          targetReleases,
-          {
-            forceRefresh: forceRefresh && attempt === 0,
-          },
-        );
-
-        if (canceled) {
-          return;
-        }
-
-        setLiveStatsByReleaseKey((currentStats) => {
-          const nextStats = { ...currentStats };
-
-          for (const result of results) {
-            nextStats[result.key] = {
-              ...result,
-              retrying: !result.ok && attempt < 2,
-            };
-          }
-
-          return nextStats;
-        });
-
-        if (attempt === 0) {
-          completedLiveStatsRefreshGenerationRef.current = refreshGeneration;
-        }
-
-        const failedReleaseKeys = new Set(
-          results.filter((result) => !result.ok).map((result) => result.key),
-        );
-
-        if (failedReleaseKeys.size > 0 && attempt < 2) {
-          retryTimer = setTimeout(() => {
-            loadLiveStats(
-              targetReleases.filter((release) =>
-                failedReleaseKeys.has(getReleaseKey(release)),
-              ),
-              attempt + 1,
-            );
-          }, 6000);
-        }
-      } catch (statsError) {
-        if (!canceled) {
-          console.error("Could not load live release stats:", statsError);
-          setLiveStatsByReleaseKey((currentStats) => {
-            const nextStats = { ...currentStats };
-
-            for (const release of targetReleases) {
-              nextStats[getReleaseKey(release)] = {
-                key: getReleaseKey(release),
-                ok: false,
-                retrying: attempt < 2,
-              };
-            }
-
-            return nextStats;
-          });
-
-          if (attempt < 2) {
-            retryTimer = setTimeout(() => {
-              loadLiveStats(targetReleases, attempt + 1);
-            }, 6000);
-          }
-        }
-      }
-    }
-
-    loadLiveStats();
-
-    return () => {
-      canceled = true;
-      clearTimeout(retryTimer);
-    };
-  }, [batchReleases, refreshGeneration, releases]);
 
   function handleRefreshTorrents() {
     setRefreshGeneration((currentGeneration) => currentGeneration + 1);
@@ -441,8 +326,8 @@ function EpisodeReleases({
     );
   }
 
-  const sortedReleases = sortReleases(releases, liveStatsByReleaseKey);
-  const sortedBatches = sortReleases(batchReleases, liveStatsByReleaseKey);
+  const sortedReleases = sortReleases(releases);
+  const sortedBatches = sortReleases(batchReleases);
   const fallbackSource = sortedReleases.find(
     (release) => release.fallbackMatch,
   )?.fallbackSource;
@@ -460,14 +345,13 @@ function EpisodeReleases({
         <>
           <div className="release-heading">
             <h4>Available releases</h4>
-            <span>Best series and episode match, then availability</span>
+            <span>Best series and episode match, then seeders</span>
           </div>
 
           {sortedReleases.map((release) => (
             <ReleaseCard
               episode={episode}
               key={getReleaseKey(release)}
-              liveStats={liveStatsByReleaseKey[getReleaseKey(release)]}
               onSelectRelease={selectionMode ? onChooseRelease : onSelectRelease}
               release={release}
               selected={selectedReleaseKey === getReleaseKey(release)}
@@ -512,7 +396,6 @@ function EpisodeReleases({
               <ReleaseCard
                 episode={episode}
                 key={getReleaseKey(release)}
-                liveStats={liveStatsByReleaseKey[getReleaseKey(release)]}
                 onSelectRelease={onSelectRelease}
                 release={release}
                 selected={false}

@@ -1,10 +1,19 @@
-# NyaAnime 0.1.1
+# NyaAnime 0.1.2
 
-This release improves playback reliability and torrent selection.
+This release improves torrent selection, playback controls, updates, and
+background streaming reliability.
 
-- Keep embedded subtitles working throughout fully downloaded videos.
-- Recover missing subtitle segments instead of silently losing captions.
-- Hover over the video timeline to see the exact timestamp.
-- Use the Left and Right arrow keys to seek by five seconds.
-- Choose releases using verified live tracker availability only.
-- Automatically refresh tracker and DHT discovery when a transfer stalls.
+- Prefer Nyaa seeder and leecher counts when an exact torrent hash matches,
+  with provider counts as the fallback.
+- Sort releases by their displayed seeder count.
+- Use familiar icon controls for playback, volume, and fullscreen.
+- Hide the fullscreen controls and cursor while the mouse is inactive.
+- Seek exactly five seconds with the Left and Right arrow keys.
+- Show the exact timestamp while hovering over the video timeline.
+- Keep active streaming and downloads running when the app is in the
+  background.
+- Refresh torrent demand, peer discovery, and video playback when returning to
+  the app.
+- Renew stalled-transfer recovery attempts instead of becoming permanently
+  stuck.
+- Keep update release notes readable and scrollable on smaller screens.

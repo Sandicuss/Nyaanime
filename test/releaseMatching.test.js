@@ -257,7 +257,7 @@ test("matches aliases that differ only by word spacing", () => {
   assert.equal(result.episodeStatus, "exact");
 });
 
-test("unmapped lookup accepts only strict series and episode matches", async (t) => {
+test("unmapped lookup keeps exact provider matches while checking Nyaa availability", async (t) => {
   const originalFetch = globalThis.fetch;
   const originalWindow = globalThis.window;
   let nyaaCalls = 0;
@@ -316,10 +316,11 @@ test("unmapped lookup accepts only strict series and episode matches", async (t)
   assert.deepEqual(releases.map((release) => release.id), [201]);
   assert.equal(releases[0].fallbackMatch, true);
   assert.equal(releases[0].fallbackSource, "AnimeTosho title search");
-  assert.equal(nyaaCalls, 0);
+  assert.equal(releases[0].seeders, 20);
+  assert.equal(nyaaCalls, 1);
 });
 
-test("unmapped lookup uses Nyaa only after structured results have no exact match", async (t) => {
+test("unmapped lookup uses Nyaa releases when the provider has no exact match", async (t) => {
   const originalFetch = globalThis.fetch;
   const originalWindow = globalThis.window;
   let nyaaCalls = 0;
@@ -488,6 +489,112 @@ test("episode lookup ranks the real season episode above a higher-seeded subseri
     releases.map((release) => release.seriesTitleMatch),
     ["exact", "unknown", "related"],
   );
+});
+
+test("episode lookup prefers Nyaa counts for an exact info-hash match", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  const infoHash = "c".repeat(40);
+  let nyaaQueries = [];
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    globalThis.window = originalWindow;
+  });
+
+  globalThis.fetch = async (url) => ({
+    json: async () => ({
+      data: [
+        {
+          id: 301,
+          info_hash: infoHash,
+          leechers: 20,
+          magnet_uri: `magnet:?xt=urn:btih:${infoHash}`,
+          seeders: 600,
+          title: "[Group] Nyaa Count Test - 01 [1080p]",
+        },
+      ],
+    }),
+    ok: true,
+    url: String(url),
+  });
+  globalThis.window = {
+    myAPI: {
+      searchNyaaReleases: async (queries) => {
+        nyaaQueries = queries;
+
+        return [
+          {
+            info_hash: infoHash,
+            leechers: 3,
+            seeders: 42,
+          },
+        ];
+      },
+    },
+  };
+
+  const releases = await getEpisodeReleases({
+    absoluteEpisodeNumber: 1,
+    animeTitles: ["Nyaa Count Test"],
+    anidbAnimeId: 993001,
+    anidbEpisodeId: 993002,
+    episodeNumber: 1,
+    seasonNumber: 1,
+  });
+
+  assert.equal(releases[0].seeders, 42);
+  assert.equal(releases[0].leechers, 3);
+  assert.equal(releases[0].availabilitySource, "nyaa");
+  assert.ok(nyaaQueries.includes("Nyaa Count Test 01"));
+});
+
+test("episode lookup retains provider counts when Nyaa is unavailable", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  const infoHash = "d".repeat(40);
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    globalThis.window = originalWindow;
+  });
+
+  globalThis.fetch = async (url) => ({
+    json: async () => ({
+      data: [
+        {
+          id: 302,
+          info_hash: infoHash,
+          leechers: 8,
+          magnet_uri: `magnet:?xt=urn:btih:${infoHash}`,
+          seeders: 125,
+          title: "[Group] Nyaa Offline Test - 01 [1080p]",
+        },
+      ],
+    }),
+    ok: true,
+    url: String(url),
+  });
+  globalThis.window = {
+    myAPI: {
+      searchNyaaReleases: async () => {
+        throw new Error("Nyaa unavailable");
+      },
+    },
+  };
+
+  const releases = await getEpisodeReleases({
+    absoluteEpisodeNumber: 1,
+    animeTitles: ["Nyaa Offline Test"],
+    anidbAnimeId: 993003,
+    anidbEpisodeId: 993004,
+    episodeNumber: 1,
+    seasonNumber: 1,
+  });
+
+  assert.equal(releases[0].seeders, 125);
+  assert.equal(releases[0].leechers, 8);
+  assert.equal(releases[0].availabilitySource, undefined);
 });
 
 test("episode lookup can bypass its provider cache on refresh", async (t) => {

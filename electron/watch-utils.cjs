@@ -147,6 +147,53 @@ function shouldRecoverStalledTransfer({
   );
 }
 
+function resetTransferRecoveryState(state, downloaded, now = Date.now()) {
+  const timestamp = Number(now);
+
+  state.lastDownloadedBytes = Math.max(0, Number(downloaded) || 0);
+  state.lastPeerRecoveryAt = 0;
+  state.lastProgressAt = Number.isFinite(timestamp)
+    ? timestamp
+    : Date.now();
+  state.peerRecoveryAttempts = 0;
+
+  return state;
+}
+
+function resetExpiredStalledTransferRecoveryBudget(
+  state,
+  {
+    maxRecoveryAttempts,
+    now = Date.now(),
+    recoveryResetMs,
+  },
+) {
+  const numericAttempts = Number(state?.peerRecoveryAttempts);
+  const numericLastRecoveryAt = Number(state?.lastPeerRecoveryAt);
+  const numericMaxAttempts = Number(maxRecoveryAttempts);
+  const numericNow = Number(now);
+  const numericResetAfter = Number(recoveryResetMs);
+
+  if (
+    !state ||
+    !Number.isFinite(numericAttempts) ||
+    !Number.isFinite(numericLastRecoveryAt) ||
+    !Number.isFinite(numericMaxAttempts) ||
+    !Number.isFinite(numericNow) ||
+    !Number.isFinite(numericResetAfter) ||
+    numericMaxAttempts <= 0 ||
+    numericResetAfter <= 0 ||
+    numericAttempts < numericMaxAttempts ||
+    numericNow - numericLastRecoveryAt < numericResetAfter
+  ) {
+    return false;
+  }
+
+  state.peerRecoveryAttempts = 0;
+
+  return true;
+}
+
 function addTorrentWithCancellation({
   client,
   destroyTorrent,
@@ -244,5 +291,7 @@ module.exports = {
   addTorrentWithCancellation,
   calculatePlaybackPieceRange,
   parseHttpByteRange,
+  resetExpiredStalledTransferRecoveryBudget,
+  resetTransferRecoveryState,
   shouldRecoverStalledTransfer,
 };

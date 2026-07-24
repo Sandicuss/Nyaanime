@@ -3,6 +3,7 @@ import {
   classifyReleaseSeriesTitle,
   getReleaseTitleMatchPriority,
 } from "./releaseMatching.js";
+import { applyNyaaAvailability } from "./releaseAvailability.js";
 
 const preferredQualities = ["1080p", "720p"];
 const providerReleaseCache = new Map();
@@ -311,6 +312,92 @@ function getSearchAliases(animeTitles) {
     .slice(0, 3);
 }
 
+function getEpisodeNyaaQueries(animeTitles, expectedEpisode) {
+  const aliases = getSearchAliases(animeTitles);
+
+  if (aliases.length === 0) {
+    return [];
+  }
+
+  const getEpisodeInteger = (value) => {
+    if (value === null || value === undefined || value === "") {
+      return null;
+    }
+
+    const number = Number(value);
+
+    return Number.isInteger(number) && number >= 0 ? number : null;
+  };
+  const absoluteEpisodeNumber = getEpisodeInteger(
+    expectedEpisode.absoluteEpisodeNumber,
+  );
+  const episodeNumber = getEpisodeInteger(expectedEpisode.episodeNumber);
+  const seasonNumber = getEpisodeInteger(expectedEpisode.seasonNumber);
+  const plainEpisodeNumber = absoluteEpisodeNumber !== null
+    ? absoluteEpisodeNumber
+    : episodeNumber;
+  const plainEpisodeToken = plainEpisodeNumber !== null
+    ? String(plainEpisodeNumber).padStart(2, "0")
+    : "";
+  const seasonEpisodeToken =
+    seasonNumber !== null && episodeNumber !== null
+      ? `S${String(seasonNumber).padStart(2, "0")}E${String(
+          episodeNumber,
+        ).padStart(2, "0")}`
+      : "";
+  const queries = [];
+
+  if (plainEpisodeToken) {
+    queries.push(`${aliases[0]} ${plainEpisodeToken}`);
+  }
+
+  if (seasonEpisodeToken) {
+    queries.push(`${aliases[0]} ${seasonEpisodeToken}`);
+  }
+
+  for (const alias of aliases.slice(1)) {
+    queries.push(plainEpisodeToken ? `${alias} ${plainEpisodeToken}` : alias);
+  }
+
+  if (queries.length === 0) {
+    queries.push(...aliases);
+  }
+
+  return [...new Set(queries)].slice(0, 3);
+}
+
+async function enrichWithNyaaAvailability(
+  releases,
+  queries,
+  { forceRefresh = false, signal } = {},
+) {
+  if (
+    releases.length === 0 ||
+    queries.length === 0 ||
+    typeof window === "undefined" ||
+    !window.myAPI?.searchNyaaReleases
+  ) {
+    return releases;
+  }
+
+  try {
+    signal?.throwIfAborted();
+    const nyaaReleases = await window.myAPI.searchNyaaReleases(queries, {
+      forceRefresh,
+    });
+    signal?.throwIfAborted();
+
+    return applyNyaaAvailability(releases, nyaaReleases);
+  } catch (error) {
+    signal?.throwIfAborted();
+    console.warn(
+      "Could not enrich release availability from Nyaa; using provider counts:",
+      error,
+    );
+    return releases;
+  }
+}
+
 function deduplicateReleases(releases) {
   const uniqueReleases = new Map();
 
@@ -373,7 +460,11 @@ async function getStrictTitleFallbackReleases({
     console.info(
       `[RELEASE DEBUG] Strict title fallback found ${strictProviderReleases.length} AnimeTosho release(s).`,
     );
-    return strictProviderReleases;
+    return enrichWithNyaaAvailability(
+      strictProviderReleases,
+      getEpisodeNyaaQueries(animeTitles, expectedEpisode),
+      { forceRefresh, signal },
+    );
   }
 
   signal?.throwIfAborted();
@@ -501,7 +592,11 @@ export async function getEpisodeReleases({
           `[RELEASE DEBUG] ${filteredReleases.length} release(s) can be displayed.`,
         );
         console.groupEnd();
-        return filteredReleases;
+        return enrichWithNyaaAvailability(
+          filteredReleases,
+          getEpisodeNyaaQueries(animeTitles, expectedEpisode),
+          { forceRefresh, signal },
+        );
       }
 
       console.warn(
@@ -574,7 +669,18 @@ export async function getBatchReleases({
   }
 
   const releases = successfulResults.flatMap((result) => result.releases);
-  const batches = filterBatchReleases(releases);
+  const enrichedReleases = await enrichWithNyaaAvailability(
+    releases,
+    animeTitle
+      ? [
+          `${animeTitle} batch`,
+          `${animeTitle} complete`,
+          animeTitle,
+        ]
+      : [],
+    { forceRefresh, signal },
+  );
+  const batches = filterBatchReleases(enrichedReleases);
 
   console.groupCollapsed(
     `[RELEASE DEBUG] Batch lookup for AniDB anime ${anidbAnimeId}`,

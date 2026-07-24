@@ -94,6 +94,67 @@ function updateTextTrackCuePosition(textTrack, position) {
   }
 }
 
+function PlayerIcon({ name }) {
+  if (name === "pause") {
+    return (
+      <svg aria-hidden="true" viewBox="0 0 24 24">
+        <path d="M7 5h4v14H7zm6 0h4v14h-4z" />
+      </svg>
+    );
+  }
+
+  if (name === "volume" || name === "muted") {
+    return (
+      <svg aria-hidden="true" viewBox="0 0 24 24">
+        <path d="M4 9v6h4l5 4V5L8 9H4z" />
+        {name === "volume" ? (
+          <path
+            d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"
+            fill="none"
+            stroke="currentColor"
+            strokeLinecap="round"
+            strokeWidth="1.8"
+          />
+        ) : (
+          <path
+            d="m16.5 9 5 6m0-6-5 6"
+            fill="none"
+            stroke="currentColor"
+            strokeLinecap="round"
+            strokeWidth="1.8"
+          />
+        )}
+      </svg>
+    );
+  }
+
+  if (name === "fullscreen" || name === "exit-fullscreen") {
+    const path =
+      name === "fullscreen"
+        ? "M9 5H5v4m10-4h4v4m0 6v4h-4M9 19H5v-4"
+        : "M5 9h4V5m6 0v4h4m0 6h-4v4m-6 0v-4H5";
+
+    return (
+      <svg aria-hidden="true" viewBox="0 0 24 24">
+        <path
+          d={path}
+          fill="none"
+          stroke="currentColor"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth="2"
+        />
+      </svg>
+    );
+  }
+
+  return (
+    <svg aria-hidden="true" viewBox="0 0 24 24">
+      <path d="M8 5v14l11-7z" />
+    </svg>
+  );
+}
+
 function TorrentStatistics({ session, videoRef }) {
   const [statistics, setStatistics] = useState(() => ({
     downloaded: session?.fileDownloaded ?? 0,
@@ -196,6 +257,8 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
     : `${episode?.type ?? "Entry"} ${episodeNumber}`;
   const episodeTitle = `${entryTitle} - ${entryLabel}`;
   const playerShellRef = useRef(null);
+  const playerControlsRef = useRef(null);
+  const controlsHideTimerRef = useRef(null);
   const videoRef = useRef(null);
   const embeddedTextTrackRef = useRef(null);
   const loadedSubtitleCuesRef = useRef(new Set());
@@ -241,6 +304,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
   const [playerMuted, setPlayerMuted] = useState(false);
   const [playerVolume, setPlayerVolume] = useState(1);
   const [timelinePreview, setTimelinePreview] = useState(null);
+  const [playerControlsVisible, setPlayerControlsVisible] = useState(true);
   const [videoBufferHealthy, setVideoBufferHealthy] = useState(false);
   const [watchFileComplete, setWatchFileComplete] = useState(false);
   const [saveFileLoading, setSaveFileLoading] = useState(false);
@@ -272,6 +336,68 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
   }, []);
 
   useEffect(() => {
+    if (!window.myAPI?.onAppForegrounded) {
+      return undefined;
+    }
+
+    return window.myAPI.onAppForegrounded(() => {
+      const video = videoRef.current;
+
+      if (
+        !video ||
+        !video.currentSrc ||
+        video.ended ||
+        !viewerPlaybackIntentRef.current ||
+        subtitleAlignmentCoordinator.isBlocking()
+      ) {
+        return;
+      }
+
+      video.play().catch(() => {
+        setPlaybackMessage(
+          "Playback is ready. Press Play to continue.",
+        );
+        setPlayerState("ready");
+      });
+    });
+  }, [subtitleAlignmentCoordinator]);
+
+  useEffect(() => {
+    function handleFullscreenChange() {
+      const fullscreen =
+        document.fullscreenElement === playerShellRef.current;
+
+      setIsFullscreen(fullscreen);
+      setPlayerControlsVisible(true);
+      clearTimeout(controlsHideTimerRef.current);
+
+      if (fullscreen && !videoRef.current?.paused) {
+        controlsHideTimerRef.current = window.setTimeout(() => {
+          if (
+            playerControlsRef.current?.matches(":hover") ||
+            playerControlsRef.current?.contains(document.activeElement)
+          ) {
+            return;
+          }
+
+          setPlayerControlsVisible(false);
+          setTimelinePreview(null);
+        }, 2200);
+      }
+    }
+
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+
+    return () => {
+      document.removeEventListener(
+        "fullscreenchange",
+        handleFullscreenChange,
+      );
+      clearTimeout(controlsHideTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     let active = true;
     let preparation = null;
 
@@ -287,6 +413,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       setCurrentPlaybackTime(0);
       setIsPlaying(false);
       setTimelinePreview(null);
+      setPlayerControlsVisible(true);
       setVideoBufferHealthy(false);
       setWatchFileComplete(false);
       setSaveFileLoading(false);
@@ -443,21 +570,6 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       }
     });
   }, [watchSession?.sessionId]);
-
-  useEffect(() => {
-    function handleFullscreenChange() {
-      setIsFullscreen(document.fullscreenElement === playerShellRef.current);
-    }
-
-    document.addEventListener("fullscreenchange", handleFullscreenChange);
-
-    return () => {
-      document.removeEventListener(
-        "fullscreenchange",
-        handleFullscreenChange,
-      );
-    };
-  }, []);
 
   useEffect(() => {
     const sessionId = watchSession?.sessionId;
@@ -1124,6 +1236,7 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
     viewerPlaybackIntentRef.current = true;
     setIsPlaying(true);
     setPlaybackMessage("");
+    showPlayerControls();
 
     if (document.activeElement === document.body) {
       playerShellRef.current?.focus({ preventScroll: true });
@@ -1143,9 +1256,14 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
 
   function handlePlaybackPaused() {
     setIsPlaying(false);
+    showPlayerControls();
 
     if (internalPauseRef.current) {
       internalPauseRef.current = false;
+      return;
+    }
+
+    if (document.hidden || !document.hasFocus()) {
       return;
     }
 
@@ -1164,6 +1282,39 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
       videoDuration || watchSession?.mediaDuration || video?.duration;
 
     return Number.isFinite(duration) && duration > 0 ? duration : 0;
+  }
+
+  function clearPlayerControlsHideTimer() {
+    clearTimeout(controlsHideTimerRef.current);
+    controlsHideTimerRef.current = null;
+  }
+
+  function schedulePlayerControlsHide() {
+    clearPlayerControlsHideTimer();
+
+    if (
+      document.fullscreenElement !== playerShellRef.current ||
+      videoRef.current?.paused
+    ) {
+      return;
+    }
+
+    controlsHideTimerRef.current = window.setTimeout(() => {
+      if (
+        playerControlsRef.current?.matches(":hover") ||
+        playerControlsRef.current?.contains(document.activeElement)
+      ) {
+        return;
+      }
+
+      setPlayerControlsVisible(false);
+      setTimelinePreview(null);
+    }, 2200);
+  }
+
+  function showPlayerControls() {
+    setPlayerControlsVisible(true);
+    schedulePlayerControlsHide();
   }
 
   function seekToTime(nextTime) {
@@ -1380,8 +1531,13 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
 
       <section
         aria-label="Video player"
-        className="player-shell"
+        className={`player-shell${
+          isFullscreen && !playerControlsVisible
+            ? " is-controls-hidden"
+            : ""
+        }`}
         onKeyDown={handlePlayerKeyDown}
+        onPointerMove={showPlayerControls}
         ref={playerShellRef}
         tabIndex="0"
       >
@@ -1408,7 +1564,10 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
                 setVideoDuration(duration);
               }
             }}
-            onEnded={() => setIsPlaying(false)}
+            onEnded={() => {
+              setIsPlaying(false);
+              showPlayerControls();
+            }}
             onError={() => {
               setError("This video could not be played in the built-in player.");
               setPlayerState("error");
@@ -1455,7 +1614,15 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
         )}
 
         {videoSourceReady && (
-          <div className="custom-player-controls">
+          <div
+            className={`custom-player-controls${
+              playerControlsVisible ? "" : " is-hidden"
+            }`}
+            onFocusCapture={showPlayerControls}
+            onPointerEnter={clearPlayerControlsHideTimer}
+            onPointerLeave={showPlayerControls}
+            ref={playerControlsRef}
+          >
             <div
               className="player-timeline-wrap"
               onPointerLeave={() => setTimelinePreview(null)}
@@ -1496,22 +1663,34 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
 
             <div className="player-control-row">
               <button
-                className="player-control-button"
+                aria-label={isPlaying ? "Pause" : "Play"}
+                className="player-icon-button"
                 onClick={togglePlayback}
+                title={isPlaying ? "Pause" : "Play"}
                 type="button"
               >
-                {isPlaying ? "Pause" : "Play"}
+                <PlayerIcon name={isPlaying ? "pause" : "play"} />
               </button>
               <span className="player-time-readout">
                 {formatMediaTime(currentPlaybackTime)} /{" "}
                 {formatMediaTime(normalizedPlayableDuration)}
               </span>
               <button
-                className="player-control-button"
+                aria-label={
+                  playerMuted || playerVolume === 0 ? "Unmute" : "Mute"
+                }
+                className="player-icon-button"
                 onClick={toggleMuted}
+                title={
+                  playerMuted || playerVolume === 0 ? "Unmute" : "Mute"
+                }
                 type="button"
               >
-                {playerMuted || playerVolume === 0 ? "Unmute" : "Mute"}
+                <PlayerIcon
+                  name={
+                    playerMuted || playerVolume === 0 ? "muted" : "volume"
+                  }
+                />
               </button>
               <input
                 aria-label="Volume"
@@ -1525,11 +1704,19 @@ function WatchPage({ anime, episode, fileIndex, release, onBack }) {
               />
               <span className="player-control-spacer" />
               <button
-                className="player-control-button"
+                aria-label={
+                  isFullscreen ? "Exit full screen" : "Enter full screen"
+                }
+                className="player-icon-button"
                 onClick={toggleFullscreen}
+                title={
+                  isFullscreen ? "Exit full screen" : "Enter full screen"
+                }
                 type="button"
               >
-                {isFullscreen ? "Exit full screen" : "Full screen"}
+                <PlayerIcon
+                  name={isFullscreen ? "exit-fullscreen" : "fullscreen"}
+                />
               </button>
             </div>
           </div>

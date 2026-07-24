@@ -75,6 +75,13 @@ contextBridge.exposeInMainWorld('myAPI', {
 
     return () => ipcRenderer.removeListener('watch-file-progress', listener);
   },
+  onAppForegrounded: (callback) => {
+    const listener = () => callback();
+
+    ipcRenderer.on('app-foregrounded', listener);
+
+    return () => ipcRenderer.removeListener('app-foregrounded', listener);
+  },
   saveWatchFile: (sessionId) =>
     ipcRenderer.invoke('save-watch-file', sessionId),
   stopWatchSession: (sessionId, leaseId, options = {}) =>

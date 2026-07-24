@@ -125,7 +125,7 @@ function UpdateManager({ busy = false }) {
       {dialogVisible && (
         <div className="update-dialog-backdrop">
           <section
-            className="update-dialog"
+            className={`update-dialog update-dialog-status-${status}`}
             role="dialog"
             aria-modal="true"
             aria-labelledby="update-dialog-title"
@@ -134,16 +134,18 @@ function UpdateManager({ busy = false }) {
 
             {status === "available" && (
               <>
-                <h2 id="update-dialog-title">
-                  Version {updateState.version} is available
-                </h2>
-                <p className="update-version-copy">
-                  You currently have version {currentVersion}. Review the
-                  changes before choosing whether to download.
-                </p>
-                <div className="update-release-notes">
-                  <strong>What&apos;s new</strong>
-                  <p>{releaseNotes}</p>
+                <div className="update-dialog-scroll-region" tabIndex="0">
+                  <h2 id="update-dialog-title">
+                    Version {updateState.version} is available
+                  </h2>
+                  <p className="update-version-copy">
+                    You currently have version {currentVersion}. Review the
+                    changes before choosing whether to download.
+                  </p>
+                  <div className="update-release-notes">
+                    <strong>What&apos;s new</strong>
+                    <p>{releaseNotes}</p>
+                  </div>
                 </div>
                 <div className="update-dialog-actions">
                   <button
