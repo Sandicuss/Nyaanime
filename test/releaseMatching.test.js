@@ -242,6 +242,133 @@ test("does not blacklist a subseries when it is the selected canonical title", (
   );
 });
 
+test("matches aliases that differ only by word spacing", () => {
+  const result = classifyReleaseSeriesTitle(
+    "[Group] Dogul Wang - 03 [1080p]",
+    {
+      absoluteEpisodeNumber: 3,
+      animeTitles: ["Dogulwang"],
+      episodeNumber: 3,
+      seasonNumber: 1,
+    },
+  );
+
+  assert.equal(result.status, "exact");
+  assert.equal(result.episodeStatus, "exact");
+});
+
+test("unmapped lookup accepts only strict series and episode matches", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  let nyaaCalls = 0;
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    globalThis.window = originalWindow;
+  });
+
+  globalThis.window = {
+    myAPI: {
+      searchNyaaReleases: async () => {
+        nyaaCalls += 1;
+        return [];
+      },
+    },
+  };
+  globalThis.fetch = async (url) => ({
+    json: async () => [
+      {
+        id: 201,
+        magnet_uri: `magnet:?xt=urn:btih:${"1".repeat(40)}`,
+        seeders: 20,
+        title: "[Exact] Fallback Test Series - 03 [1080p]",
+      },
+      {
+        id: 202,
+        magnet_uri: `magnet:?xt=urn:btih:${"2".repeat(40)}`,
+        seeders: 200,
+        title: "[Wrong] Fallback Test Series - 02 [1080p]",
+      },
+      {
+        id: 203,
+        magnet_uri: `magnet:?xt=urn:btih:${"3".repeat(40)}`,
+        seeders: 300,
+        title: "[Related] Fallback Test Series Special - 03 [1080p]",
+      },
+      {
+        id: 204,
+        magnet_uri: `magnet:?xt=urn:btih:${"4".repeat(40)}`,
+        seeders: 400,
+        title: "[Unknown] Different Name - 03 [1080p]",
+      },
+    ],
+    ok: true,
+    url: String(url),
+  });
+
+  const releases = await getEpisodeReleases({
+    absoluteEpisodeNumber: 3,
+    animeTitles: ["Fallback Test Series"],
+    episodeNumber: 3,
+    seasonNumber: 1,
+  });
+
+  assert.deepEqual(releases.map((release) => release.id), [201]);
+  assert.equal(releases[0].fallbackMatch, true);
+  assert.equal(releases[0].fallbackSource, "AnimeTosho title search");
+  assert.equal(nyaaCalls, 0);
+});
+
+test("unmapped lookup uses Nyaa only after structured results have no exact match", async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  let nyaaCalls = 0;
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    globalThis.window = originalWindow;
+  });
+
+  globalThis.fetch = async (url) => ({
+    json: async () => [],
+    ok: true,
+    url: String(url),
+  });
+  globalThis.window = {
+    myAPI: {
+      searchNyaaReleases: async () => {
+        nyaaCalls += 1;
+
+        return [
+          {
+            id: "nyaa-exact",
+            magnet_uri: `magnet:?xt=urn:btih:${"a".repeat(40)}`,
+            seeders: 8,
+            title: "[Group] Nyaa Fallback Test Episode 04 [720p]",
+          },
+          {
+            id: "nyaa-wrong",
+            magnet_uri: `magnet:?xt=urn:btih:${"b".repeat(40)}`,
+            seeders: 80,
+            title: "[Group] Nyaa Fallback Test Episode 05 [1080p]",
+          },
+        ];
+      },
+    },
+  };
+
+  const releases = await getEpisodeReleases({
+    absoluteEpisodeNumber: 4,
+    animeTitles: ["Nyaa Fallback Test"],
+    episodeNumber: 4,
+    seasonNumber: 1,
+  });
+
+  assert.deepEqual(releases.map((release) => release.id), ["nyaa-exact"]);
+  assert.equal(releases[0].fallbackSource, "Nyaa RSS");
+  assert.equal(nyaaCalls, 1);
+});
+
 test("episode lookup removes the reported conflict but keeps alternate naming", async (t) => {
   const originalFetch = globalThis.fetch;
   let requestedUrl = null;
@@ -361,4 +488,51 @@ test("episode lookup ranks the real season episode above a higher-seeded subseri
     releases.map((release) => release.seriesTitleMatch),
     ["exact", "unknown", "related"],
   );
+});
+
+test("episode lookup can bypass its provider cache on refresh", async (t) => {
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  globalThis.fetch = async (url) => {
+    fetchCount += 1;
+
+    return {
+      json: async () => ({
+        data: [
+          {
+            id: fetchCount,
+            seeders: fetchCount,
+            title: "[Group] Cache Test Show - 01 [1080p]",
+          },
+        ],
+      }),
+      ok: true,
+      url: String(url),
+    };
+  };
+
+  const request = {
+    absoluteEpisodeNumber: 1,
+    animeTitles: ["Cache Test Show"],
+    anidbAnimeId: 991001,
+    anidbEpisodeId: 991002,
+    episodeNumber: 1,
+    seasonNumber: 1,
+  };
+  const firstResult = await getEpisodeReleases(request);
+  const cachedResult = await getEpisodeReleases(request);
+  const refreshedResult = await getEpisodeReleases({
+    ...request,
+    forceRefresh: true,
+  });
+
+  assert.equal(fetchCount, 2);
+  assert.equal(firstResult[0].id, 1);
+  assert.equal(cachedResult[0].id, 1);
+  assert.equal(refreshedResult[0].id, 2);
 });

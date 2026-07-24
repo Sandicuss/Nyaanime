@@ -147,6 +147,50 @@ h4 {
   letter-spacing: 0;
 }
 
+.sonic-search-runner {
+  position: fixed;
+  z-index: 75;
+  bottom: 14px;
+  left: 0;
+  width: clamp(82px, 9vw, 120px);
+  pointer-events: none;
+  animation: sonic-run-across 8s linear infinite;
+  will-change: transform;
+}
+
+.sonic-search-runner img {
+  display: block;
+  width: 100%;
+  image-rendering: pixelated;
+  animation: sonic-face-direction 8s linear infinite;
+}
+
+@keyframes sonic-run-across {
+  0% {
+    transform: translateX(-130px);
+  }
+
+  50% {
+    transform: translateX(calc(100vw + 20px));
+  }
+
+  100% {
+    transform: translateX(-130px);
+  }
+}
+
+@keyframes sonic-face-direction {
+  0%,
+  49.99% {
+    transform: scaleX(1);
+  }
+
+  50%,
+  100% {
+    transform: scaleX(-1);
+  }
+}
+
 .download-dropdown {
   position: relative;
 }
@@ -879,6 +923,25 @@ h4 {
   margin-top: 40px;
 }
 
+.mapping-fallback-notice,
+.release-fallback-notice {
+  padding: 11px 13px;
+  border: 1px solid #66572d;
+  border-radius: 5px;
+  color: #f2dda0;
+  background: #282312;
+  line-height: 1.5;
+}
+
+.mapping-fallback-notice {
+  margin: 24px 0 -16px;
+}
+
+.release-fallback-notice {
+  margin: 10px 0;
+  font-size: 0.88rem;
+}
+
 .episode-list-tools {
   display: flex;
   align-items: center;
@@ -1075,6 +1138,12 @@ h4 {
   padding: 14px 10px 24px 178px;
 }
 
+.episode-release-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 10px;
+}
+
 .release-heading {
   margin-bottom: 10px;
 }
@@ -1142,6 +1211,11 @@ h4 {
 .release-badges > .selected-badge {
   color: #f4f2ed;
   background: #a63849;
+}
+
+.release-badges > .fallback-badge {
+  color: #17130a;
+  background: #d7b552;
 }
 
 .bulk-download-bar {
@@ -1809,8 +1883,26 @@ h4 {
   font-size: 0.84rem;
 }
 
+.player-loading .watch-preparation-status {
+  max-width: min(560px, calc(100% - 32px));
+}
+
+.player-loading .watch-preparation-status.is-warning {
+  color: #ddc891;
+}
+
 .player-error .secondary-button {
   margin-top: 8px;
+}
+
+.watch-player-message {
+  margin: 10px 2px 0;
+  padding: 9px 11px;
+  border: 1px solid #564a2f;
+  border-radius: 5px;
+  color: #ddc891;
+  background: #211d14;
+  font-size: 0.8rem;
 }
 
 .watch-toolbar {
@@ -1885,12 +1977,14 @@ h4 {
   color: #9da1a9;
 }
 
-.subtitle-appearance {
+.subtitle-appearance,
+.torrent-statistics {
   margin-top: 14px;
   border-bottom: 1px solid #2a2d32;
 }
 
-.subtitle-appearance summary {
+.subtitle-appearance summary,
+.torrent-statistics summary {
   padding: 13px 2px;
   cursor: pointer;
   font-weight: 750;
@@ -2009,6 +2103,47 @@ h4 {
   color: #c4c6cb;
   cursor: pointer;
   font-size: 0.86rem;
+}
+
+.torrent-statistics-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 4px 0 18px;
+}
+
+.torrent-statistics-grid > div {
+  min-width: 0;
+  padding: 11px 12px;
+  border: 1px solid #2d3036;
+  border-radius: 5px;
+  background: #15171a;
+}
+
+.torrent-statistics-grid dt {
+  margin-bottom: 5px;
+  color: #858a93;
+  font-size: 0.66rem;
+  font-weight: 750;
+  text-transform: uppercase;
+}
+
+.torrent-statistics-grid dd {
+  margin: 0;
+  color: #f1f0ec;
+  font-size: 0.94rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.torrent-statistics-grid small {
+  display: block;
+  margin-top: 4px;
+  color: #858a93;
+  font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .subtitle-color-white::cue {
@@ -2161,6 +2296,10 @@ h4 {
     grid-template-columns: 1fr;
   }
 
+  .torrent-statistics-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
   .download-stats {
     grid-template-columns: repeat(2, minmax(90px, 1fr));
   }
@@ -2231,7 +2370,9 @@ h4 {
 
   .watch-header,
   .watch-toolbar,
-  .subtitle-appearance {
+  .subtitle-appearance,
+  .torrent-statistics,
+  .watch-player-message {
     margin-right: 12px;
     margin-left: 12px;
   }
@@ -2245,6 +2386,10 @@ h4 {
   .appearance-controls {
     align-items: start;
     flex-direction: column;
+  }
+
+  .torrent-statistics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

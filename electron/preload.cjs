@@ -5,7 +5,10 @@ contextBridge.exposeInMainWorld('myAPI', {
   // Expose a function that wraps IPC invoking
   fetchData: (payload) => ipcRenderer.invoke('request-system-data', payload),
   chooseDownloadFolder: () => ipcRenderer.invoke('choose-download-folder'),
-  getReleaseLiveStats: (releases) => ipcRenderer.invoke('get-release-live-stats', releases),
+  getReleaseLiveStats: (releases, options = {}) =>
+    ipcRenderer.invoke('get-release-live-stats', releases, options),
+  searchNyaaReleases: (queries, options = {}) =>
+    ipcRenderer.invoke('search-nyaa-releases', queries, options),
   startDownload: (magnet, folderPath, fileIndex, torrentUrl) =>
     ipcRenderer.invoke(
       'start-download',
@@ -29,7 +32,17 @@ contextBridge.exposeInMainWorld('myAPI', {
     return () => ipcRenderer.removeListener("download-progress", listener);
   },
   inspectWatchTorrent: (magnet) => ipcRenderer.invoke('inspect-watch-torrent', magnet),
-  startWatchSession: (magnet, fileIndex) => ipcRenderer.invoke('start-watch-session', magnet, fileIndex),
+  startWatchSession: (magnet, fileIndex, options = {}) =>
+    ipcRenderer.invoke('start-watch-session', magnet, fileIndex, options),
+  cancelWatchPreparation: (requestId) =>
+    ipcRenderer.invoke('cancel-watch-preparation', requestId),
+  onWatchPreparationStatus: (callback) => {
+    const listener = (event, status) => callback(status);
+
+    ipcRenderer.on('watch-preparation-status', listener);
+
+    return () => ipcRenderer.removeListener('watch-preparation-status', listener);
+  },
   extractEmbeddedSubtitles: (sessionId) => ipcRenderer.invoke('extract-embedded-subtitles', sessionId),
   getWatchSubtitleSegment: (sessionId, subtitleIndex, timeSeconds, priority) =>
     ipcRenderer.invoke(
@@ -41,6 +54,8 @@ contextBridge.exposeInMainWorld('myAPI', {
     ),
   cancelWatchSubtitlePrefetch: (sessionId) =>
     ipcRenderer.invoke('cancel-watch-subtitle-prefetch', sessionId),
+  cancelWatchSubtitleWork: (sessionId) =>
+    ipcRenderer.invoke('cancel-watch-subtitle-work', sessionId),
   onWatchFileProgress: (callback) => {
     const listener = (event, progress) => callback(progress);
 
@@ -50,5 +65,6 @@ contextBridge.exposeInMainWorld('myAPI', {
   },
   saveWatchFile: (sessionId) =>
     ipcRenderer.invoke('save-watch-file', sessionId),
-  stopWatchSession: (sessionId) => ipcRenderer.invoke('stop-watch-session', sessionId),
+  stopWatchSession: (sessionId, leaseId, options = {}) =>
+    ipcRenderer.invoke('stop-watch-session', sessionId, leaseId, options),
 });

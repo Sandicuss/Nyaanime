@@ -156,6 +156,10 @@ export function collectAnimeTitleAliases(anime, mappingData) {
     addAlias(aliases, seenAliases, value);
   }
 
+  for (const value of anime?.synonyms ?? []) {
+    addAlias(aliases, seenAliases, value);
+  }
+
   addAlias(aliases, seenAliases, mapping?.mainTitle);
 
   for (const value of Object.values(mapping?.title ?? {})) {
@@ -186,6 +190,7 @@ export function classifyReleaseSeriesTitle(
 
   const { candidateTitle, episodeNumber } = candidate;
   const normalizedCandidate = normalizeIdentity(candidateTitle);
+  const compactCandidate = normalizedCandidate.replaceAll(" ", "");
   const normalizedEpisodeTitles = episodeTitles
     .map(normalizeIdentity)
     .filter(Boolean);
@@ -201,9 +206,12 @@ export function classifyReleaseSeriesTitle(
     normalizedAliases.some(
       (alias) =>
         normalizedCandidate === alias ||
+        compactCandidate === alias.replaceAll(" ", "") ||
         normalizedEpisodeTitles.some(
           (episodeTitle) =>
-            normalizedCandidate === `${alias} ${episodeTitle}`,
+            normalizedCandidate === `${alias} ${episodeTitle}` ||
+            compactCandidate ===
+              `${alias} ${episodeTitle}`.replaceAll(" ", ""),
         ),
     )
   ) {

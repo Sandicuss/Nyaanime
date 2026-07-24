@@ -47,6 +47,7 @@ function EpisodeList({
     .filter((selection) => selection.release);
   const unresolvedSelectionCount =
     selectedEpisodes.length - readySelections.length;
+  const canFindBatch = Boolean(anidbAnimeId);
 
   const handleChooseRelease = useCallback((release, episode) => {
     const episodeId = getEpisodeId(episode);
@@ -161,7 +162,12 @@ function EpisodeList({
           <button
             type="button"
             className="secondary-button"
-            disabled={batchStatus === "loading"}
+            disabled={!canFindBatch || batchStatus === "loading"}
+            title={
+              canFindBatch
+                ? undefined
+                : "Batch lookup needs a verified anime mapping"
+            }
             onClick={handleFindBatch}
           >
             {batchStatus === "loading"
@@ -266,7 +272,9 @@ function EpisodeList({
 
                   <div>
                     <h3>
-                      {title} - {entryLabel}
+                      {episode.isFallbackEpisode
+                        ? entryLabel
+                        : `${title} - ${entryLabel}`}
                     </h3>
                     <p>
                       {episode.type}

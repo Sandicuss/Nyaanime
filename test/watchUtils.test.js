@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+
+const require = createRequire(import.meta.url);
+const {
+  addTorrentWithCancellation,
+  calculatePlaybackPieceRange,
+  parseHttpByteRange,
+} = require("../electron/watch-utils.cjs");
+
+function createTorrentAddHarness() {
+  const additions = [];
+  const client = {
+    add(source, options, onReady) {
+      const torrent = new EventEmitter();
+
+      torrent.source = source;
+      additions.push({ onReady, options, source, torrent });
+
+      return torrent;
+    },
+  };
+
+  return { additions, client };
+}
+
+test("parses explicit and open-ended HTTP byte ranges", () => {
+  assert.deepEqual(parseHttpByteRange("bytes=10-19", 100), {
+    start: 10,
+    end: 19,
+  });
+  assert.deepEqual(parseHttpByteRange("bytes=10-", 100), {
+    start: 10,
+    end: 99,
+  });
+  assert.deepEqual(parseHttpByteRange("bytes=0-0", 100), {
+    start: 0,
+    end: 0,
+  });
+  assert.deepEqual(parseHttpByteRange(" BYTES=99- ", 100), {
+    start: 99,
+    end: 99,
+  });
+});
+
+test("parses suffix ranges from the end of the file", () => {
+  assert.deepEqual(parseHttpByteRange("bytes=-20", 100), {
+    start: 80,
+    end: 99,
+  });
+  assert.deepEqual(parseHttpByteRange("bytes=-100", 100), {
+    start: 0,
+    end: 99,
+  });
+  assert.deepEqual(parseHttpByteRange("bytes=-500", 100), {
+    start: 0,
+    end: 99,
+  });
+});
+
+test("clamps a requested end that extends beyond the file", () => {
+  assert.deepEqual(parseHttpByteRange("bytes=80-500", 100), {
+    start: 80,
+    end: 99,
+  });
+});
+
+test("caps an open-ended playback request to the lookahead piece window", () => {
+  const mebibyte = 1024 * 1024;
+  const fileSize = 100 * mebibyte;
+  const start = 20 * mebibyte;
+
+  assert.deepEqual(
+    calculatePlaybackPieceRange({
+      fileOffset: 0,
+      fileSize,
+      lookaheadBytes: 16 * mebibyte,
+      pieceCount: 100,
+      pieceLength: mebibyte,
+      requestedEnd: fileSize - 1,
+      start,
+    }),
+    {
+      end: 36 * mebibyte - 1,
+      endPiece: 35,
+      startPiece: 20,
+    },
+  );
+});
+
+test("rejects malformed, multiple, and unsatisfiable ranges", () => {
+  const invalidRanges = [
+    undefined,
+    null,
+    "",
+    "bytes=",
+    "bytes=-",
+    "bytes=-0",
+    "bytes=5-4",
+    "bytes=100-",
+    "bytes=0-1,5-9",
+    "bytes=one-two",
+    "bytes=1.5-2",
+    "items=0-1",
+    `bytes=${Number.MAX_SAFE_INTEGER + 1}-`,
+  ];
+
+  for (const range of invalidRanges) {
+    assert.equal(
+      parseHttpByteRange(range, 100),
+      null,
+      `expected ${String(range)} to be rejected`,
+    );
+  }
+});
+
+test("requires a positive safe integer file size", () => {
+  for (const fileSize of [
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+  ]) {
+    assert.equal(parseHttpByteRange("bytes=0-", fileSize), null);
+  }
+});
+
+test("cancel destroys the immediate torrent once and ignores late readiness", async () => {
+  const { additions, client } = createTorrentAddHarness();
+  const destroyed = [];
+  const cancellation = new Error("viewer left the watch page");
+  const operation = addTorrentWithCancellation({
+    client,
+    destroyTorrent: async (torrent) => {
+      destroyed.push(torrent);
+    },
+    options: { deselect: true },
+    source: "magnet:?xt=urn:btih:first",
+    timeoutMs: 1_000,
+  });
+
+  assert.equal(operation.torrent, additions[0].torrent);
+  assert.equal(operation.cancel(cancellation), true);
+  assert.equal(operation.cancel(), false);
+  await assert.rejects(operation.promise, (error) => error === cancellation);
+  assert.deepEqual(destroyed, [operation.torrent]);
+
+  additions[0].onReady(operation.torrent);
+  await Promise.resolve();
+  assert.deepEqual(destroyed, [operation.torrent]);
+});
+
+test("metadata timeout rejects and destroys the immediate torrent once", async () => {
+  const { client } = createTorrentAddHarness();
+  let destroyCount = 0;
+  const operation = addTorrentWithCancellation({
+    client,
+    destroyTorrent: async () => {
+      destroyCount += 1;
+    },
+    source: "magnet:?xt=urn:btih:timeout",
+    timeoutMs: 5,
+  });
+
+  await assert.rejects(operation.promise, /metadata source timed out/i);
+  assert.equal(destroyCount, 1);
+  assert.equal(operation.cancel(), false);
+  assert.equal(destroyCount, 1);
+});
+
+test("successful readiness resolves without destroying the torrent", async () => {
+  const { additions, client } = createTorrentAddHarness();
+  let destroyCount = 0;
+  const operation = addTorrentWithCancellation({
+    client,
+    destroyTorrent: async () => {
+      destroyCount += 1;
+    },
+    source: "magnet:?xt=urn:btih:ready",
+    timeoutMs: 1_000,
+  });
+
+  additions[0].onReady(operation.torrent);
+
+  assert.equal(await operation.promise, operation.torrent);
+  assert.equal(operation.cancel(), false);
+  assert.equal(destroyCount, 0);
+});
+
+test("a duplicate error followed synchronously by ready reuses the existing torrent", async () => {
+  const { additions, client } = createTorrentAddHarness();
+  const existingTorrent = new EventEmitter();
+  let destroyCount = 0;
+  const operation = addTorrentWithCancellation({
+    client,
+    destroyTorrent: async () => {
+      destroyCount += 1;
+    },
+    source: "magnet:?xt=urn:btih:duplicate",
+    timeoutMs: 1_000,
+  });
+
+  operation.torrent.emit("error", new Error("duplicate torrent"));
+  additions[0].onReady(existingTorrent);
+
+  assert.equal(await operation.promise, existingTorrent);
+  await Promise.resolve();
+  assert.equal(destroyCount, 0);
+});
+
+test("independent torrent starts do not wait for each other's metadata", async () => {
+  const { additions, client } = createTorrentAddHarness();
+  const destroyed = [];
+  const first = addTorrentWithCancellation({
+    client,
+    destroyTorrent: async (torrent) => {
+      destroyed.push(torrent);
+    },
+    source: "magnet:?xt=urn:btih:first",
+    timeoutMs: 1_000,
+  });
+  const second = addTorrentWithCancellation({
+    client,
+    destroyTorrent: async (torrent) => {
+      destroyed.push(torrent);
+    },
+    source: "magnet:?xt=urn:btih:second",
+    timeoutMs: 1_000,
+  });
+
+  assert.deepEqual(
+    additions.map((addition) => addition.source),
+    [
+      "magnet:?xt=urn:btih:first",
+      "magnet:?xt=urn:btih:second",
+    ],
+  );
+
+  first.cancel();
+  second.cancel();
+  await Promise.allSettled([first.promise, second.promise]);
+
+  assert.equal(destroyed.length, 2);
+});

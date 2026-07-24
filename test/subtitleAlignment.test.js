@@ -3,7 +3,10 @@ import { test } from "node:test";
 
 import {
   createSubtitleAlignmentCoordinator,
+  getSubtitlePrefetchSegmentStarts,
   getSubtitleSegmentStart,
+  getSubtitleSelectionAfterScan,
+  shouldResumeAfterSubtitleAlignment,
 } from "../src/subtitleAlignment.js";
 
 function createDeferred() {
@@ -22,6 +25,74 @@ test("subtitle segment boundaries are stable", () => {
   assert.equal(getSubtitleSegmentStart(9.999, 10), 0);
   assert.equal(getSubtitleSegmentStart(10, 10), 10);
   assert.equal(getSubtitleSegmentStart(29, 10), 20);
+});
+
+test("deferred scans preserve an explicit Off choice and a working sidecar", () => {
+  const subtitles = [
+    { id: "sidecar", supported: true },
+    { id: "embedded", supported: true },
+  ];
+
+  assert.equal(
+    getSubtitleSelectionAfterScan({
+      currentId: "",
+      preferredId: "embedded",
+      selectionTouched: true,
+      subtitles,
+    }),
+    "",
+  );
+  assert.equal(
+    getSubtitleSelectionAfterScan({
+      currentId: "sidecar",
+      preferredId: "embedded",
+      selectionTouched: false,
+      subtitles,
+    }),
+    "sidecar",
+  );
+});
+
+test("deferred scans fall back when the current subtitle disappeared", () => {
+  assert.equal(
+    getSubtitleSelectionAfterScan({
+      currentId: "missing",
+      preferredId: "embedded",
+      selectionTouched: true,
+      subtitles: [{ id: "embedded", supported: true }],
+    }),
+    "embedded",
+  );
+});
+
+test("subtitle prefetch candidates stay inside the playable buffer", () => {
+  assert.deepEqual(
+    getSubtitlePrefetchSegmentStarts({
+      bufferedEnd: 17,
+      currentTime: 5,
+      mediaDuration: 100,
+      segmentDuration: 10,
+    }),
+    [0],
+  );
+  assert.deepEqual(
+    getSubtitlePrefetchSegmentStarts({
+      bufferedEnd: 25,
+      currentTime: 5,
+      mediaDuration: 100,
+      segmentDuration: 10,
+    }),
+    [0, 10],
+  );
+  assert.deepEqual(
+    getSubtitlePrefetchSegmentStarts({
+      bufferedEnd: 40,
+      currentTime: 15,
+      mediaDuration: 25,
+      segmentDuration: 10,
+    }),
+    [10, 20],
+  );
 });
 
 test("only the latest rapid seek can unlock and resume playback", async () => {
@@ -120,4 +191,60 @@ test("retargeting and subtitle changes keep stale work from unlocking", () => {
     "stale",
   );
   assert.equal(coordinator.isBlocking(), false);
+});
+
+test("a current viewer pause overrides the seek-time resume snapshot", () => {
+  const coordinator = createSubtitleAlignmentCoordinator();
+  const alignment = coordinator.begin({
+    generation: 4,
+    segmentStart: 50,
+    shouldResume: true,
+  });
+  const completionStatus = coordinator.finish(alignment, {
+    generation: 4,
+    segmentStart: 50,
+  });
+
+  assert.equal(alignment.shouldResume, true);
+  assert.equal(
+    shouldResumeAfterSubtitleAlignment({
+      completionStatus,
+      viewerIntendsPlayback: false,
+    }),
+    false,
+  );
+});
+
+test("current viewer play intent resumes after the latest alignment", () => {
+  const coordinator = createSubtitleAlignmentCoordinator();
+  const alignment = coordinator.begin({
+    generation: 5,
+    segmentStart: 60,
+    shouldResume: false,
+  });
+  const completionStatus = coordinator.finish(alignment, {
+    generation: 5,
+    segmentStart: 60,
+  });
+
+  assert.equal(alignment.shouldResume, false);
+  assert.equal(
+    shouldResumeAfterSubtitleAlignment({
+      completionStatus,
+      viewerIntendsPlayback: true,
+    }),
+    true,
+  );
+});
+
+test("stale or unfinished subtitle work never resumes playback", () => {
+  for (const completionStatus of ["stale", "retargeted", "seeking"]) {
+    assert.equal(
+      shouldResumeAfterSubtitleAlignment({
+        completionStatus,
+        viewerIntendsPlayback: true,
+      }),
+      false,
+    );
+  }
 });

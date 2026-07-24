@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { getAnimeFallbackMetadata } from "./anilist.js";
+import { createFallbackEpisodes } from "./episodeFallback.js";
 import { getAnimeMapping } from "./mapping.js";
 import { collectAnimeTitleAliases } from "./releaseMatching.js";
 import EpisodeList from "./EpisodeList.jsx";
@@ -7,6 +9,7 @@ function AnimeDetails({ anime, onBack, onBulkDownload, onSelectRelease }) {
   const [episodes, setEpisodes] = useState([]);
   const [anidbAnimeId, setAnidbAnimeId] = useState(null);
   const [animeTitles, setAnimeTitles] = useState([]);
+  const [mappingFallback, setMappingFallback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const title = anime.title.english || anime.title.romaji;
@@ -21,8 +24,36 @@ function AnimeDetails({ anime, onBack, onBulkDownload, onSelectRelease }) {
         setError(null);
         const mappingData = await getAnimeMapping(anime.id);
         setAnidbAnimeId(mappingData.mappings?.anidb_id ?? null);
-        setAnimeTitles(collectAnimeTitleAliases(anime, mappingData));
-        const episodeList = Object.values(mappingData.episodes || {});
+        setMappingFallback(Boolean(mappingData.mappingFallback));
+        let fallbackMetadata = null;
+
+        if (mappingData.mappingFallback) {
+          try {
+            fallbackMetadata = await getAnimeFallbackMetadata(anime.id);
+          } catch (fallbackError) {
+            console.warn(
+              "Could not load supplemental AniList episode metadata:",
+              fallbackError,
+            );
+          }
+        }
+
+        const animeWithFallbackMetadata = fallbackMetadata
+          ? {
+              ...anime,
+              ...fallbackMetadata,
+              title: {
+                ...anime.title,
+                ...fallbackMetadata.title,
+              },
+            }
+          : anime;
+        setAnimeTitles(
+          collectAnimeTitleAliases(animeWithFallbackMetadata, mappingData),
+        );
+        const episodeList = mappingData.mappingFallback
+          ? createFallbackEpisodes(anime, fallbackMetadata)
+          : Object.values(mappingData.episodes || {});
 
         episodeList.sort((a, b) =>
           String(a.episode).localeCompare(String(b.episode), undefined, {
@@ -83,14 +114,22 @@ function AnimeDetails({ anime, onBack, onBulkDownload, onSelectRelease }) {
       ) : error ? (
         <p className="error-message">{error}</p>
       ) : (
-        <EpisodeList
-          episodes={episodes}
-          anidbAnimeId={anidbAnimeId}
-          animeTitle={title}
-          animeTitles={animeTitles}
-          onBulkDownload={onBulkDownload}
-          onSelectRelease={onSelectRelease}
-        />
+        <>
+          {mappingFallback && (
+            <p className="mapping-fallback-notice" role="status">
+              Episode mapping is not available yet. Using strict title-based
+              release matching.
+            </p>
+          )}
+          <EpisodeList
+            episodes={episodes}
+            anidbAnimeId={anidbAnimeId}
+            animeTitle={title}
+            animeTitles={animeTitles}
+            onBulkDownload={onBulkDownload}
+            onSelectRelease={onSelectRelease}
+          />
+        </>
       )}
     </main>
   );

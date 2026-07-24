@@ -8,6 +8,12 @@ const { execFile, spawn } = require("child_process");
 const { promisify } = require("util");
 const ffmpegPath = require("ffmpeg-static");
 const ffprobePath = require("ffprobe-static").path;
+const {
+  addTorrentWithCancellation,
+  calculatePlaybackPieceRange,
+  parseHttpByteRange,
+} = require("./watch-utils.cjs");
+const { parseNyaaRss } = require("./release-utils.cjs");
 
 const execFileAsync = promisify(execFile);
 
@@ -17,6 +23,11 @@ let torrentClient = null;
 const downloadLogIntervals = new Map();
 const watchSessions = new Map();
 const watchCleanupPromises = new Map();
+const watchSessionCleanupPromises = new Map();
+const watchInfoHashLocks = new Map();
+const watchPreparationRequests = new Map();
+const watchTorrentResources = new Map();
+const downloadTerminalPromises = new WeakMap();
 const downloadInfoHashes = new Set();
 const downloadFileIndexes = new Map();
 const torrentInspectionPromises = new Map();
@@ -24,25 +35,37 @@ const torrentMetadataCache = new Map();
 const liveStatsCache = new Map();
 const liveStatsPromises = new Map();
 const liveStatsWaiters = [];
+const nyaaSearchCache = new Map();
+const nyaaSearchPromises = new Map();
 const queuedDownloads = [];
-let watchSessionStartQueue = Promise.resolve();
 let activeDownloadJob = null;
 let activeLiveStatsRequests = 0;
 let downloadSpeedLimitBytesPerSecond = -1;
 let nextDownloadQueueOrder = 0;
 let isQuittingAfterCleanup = false;
 let nextWatchSessionSerial = 0;
+let nextWatchLeaseSerial = 0;
+let nextWatchPreparationSerial = 0;
 
 const SUBTITLE_SEGMENT_SECONDS = 10;
 const SUBTITLE_SEGMENT_OVERLAP_SECONDS = 1;
 const SUBTITLE_FAST_SEEK_PREROLL_SECONDS = 10;
 const SUBTITLE_EXTRACTION_TIMEOUT_MILLISECONDS = 45 * 1000;
+const MEDIA_PROBE_TIMEOUT_MILLISECONDS = 30 * 1000;
+const WATCH_IDLE_GRACE_MILLISECONDS = 2 * 1000;
+const WATCH_SERVER_CLOSE_TIMEOUT_MILLISECONDS = 1500;
+const WATCH_TORRENT_DESTROY_TIMEOUT_MILLISECONDS = 3 * 1000;
+const WATCH_PLAYBACK_LOOKAHEAD_BYTES = 16 * 1024 * 1024;
+const WATCH_PLAYBACK_PRIORITY = 100;
+const WATCH_PEER_REFRESH_INTERVAL_MILLISECONDS = 45 * 1000;
 const LIVE_STATS_CACHE_MILLISECONDS = 2 * 60 * 1000;
 const LIVE_STATS_FAILURE_CACHE_MILLISECONDS = 5 * 1000;
 const METADATA_CACHE_MILLISECONDS = 10 * 60 * 1000;
 const MAX_CONCURRENT_LIVE_STATS_REQUESTS = 2;
 const TORRENT_METADATA_TIMEOUT_MILLISECONDS = 90 * 1000;
 const TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS = 15 * 1000;
+const NYAA_SEARCH_TIMEOUT_MILLISECONDS = 15 * 1000;
+const NYAA_SEARCH_CACHE_MILLISECONDS = 2 * 60 * 1000;
 
 const ADDITIONAL_TRACKERS = [
   "udp://tracker.opentrackr.org:1337/announce",
@@ -328,7 +351,8 @@ async function processDownloadQueue() {
   });
 
   try {
-    const response = await startQueuedDownload(job);
+    job.startPromise = startQueuedDownload(job);
+    const response = await job.startPromise;
 
     if (!response.ok) {
       if (!job.cancelRequested) {
@@ -351,6 +375,8 @@ async function processDownloadQueue() {
     }
 
     finishActiveDownloadJob(job.infoHash);
+  } finally {
+    job.startPromise = null;
   }
 }
 
@@ -401,6 +427,120 @@ function kickstartDownload(torrent) {
   torrent.discovery?._dhtAnnounce?.();
 }
 
+function createUserDownloadStoragePolicy() {
+  return {
+    destroyStoreOnFinalRelease: false,
+    ownsTempFolder: false,
+    storeKind: "user",
+    tempFolderPath: null,
+  };
+}
+
+function createTemporaryDownloadStoragePolicy(tempFolderPath) {
+  return {
+    destroyStoreOnFinalRelease: true,
+    ownsTempFolder: true,
+    storeKind: "temp",
+    tempFolderPath,
+  };
+}
+
+function applyStoragePolicy(target, storagePolicy) {
+  target.destroyStoreOnFinalRelease =
+    storagePolicy.destroyStoreOnFinalRelease;
+  target.ownsTempFolder = storagePolicy.ownsTempFolder;
+  target.storeKind = storagePolicy.storeKind;
+  target.tempFolderPath = storagePolicy.tempFolderPath;
+}
+
+function getDownloadStoragePolicyForTorrent(torrent) {
+  const infoHash = torrent?.infoHash;
+  const monitor = infoHash ? downloadLogIntervals.get(infoHash) : null;
+
+  if (monitor?.torrent === torrent && monitor.storagePolicy) {
+    return monitor.storagePolicy;
+  }
+
+  if (activeDownloadJob?.torrent === torrent && activeDownloadJob.storagePolicy) {
+    return activeDownloadJob.storagePolicy;
+  }
+
+  return createUserDownloadStoragePolicy();
+}
+
+function getWatchTorrentResourceForTorrent(torrent) {
+  if (!torrent?.infoHash) {
+    return null;
+  }
+
+  const resource = watchTorrentResources.get(torrent.infoHash);
+
+  if (
+    !resource ||
+    resource.torrent !== torrent ||
+    resource.cleanupPromise ||
+    torrent.destroyed
+  ) {
+    return null;
+  }
+
+  return resource;
+}
+
+function watchResourceHasPlaybackUsers(resource) {
+  return Boolean(
+    resource &&
+      (resource.preparationCount > 0 || resource.sessionIds.size > 0),
+  );
+}
+
+function claimDownloadTorrentRole(torrent, storagePolicy) {
+  if (!torrent || torrent.destroyed) {
+    return null;
+  }
+
+  downloadTerminalPromises.delete(torrent);
+
+  const resource = getWatchTorrentResourceForTorrent(torrent);
+
+  if (!resource) {
+    return null;
+  }
+
+  resource.cleanupRequested = false;
+  resource.downloadActive = true;
+  resource.lifetimeManaged = true;
+  resource.ownsTorrent = false;
+  applyStoragePolicy(resource, storagePolicy);
+
+  for (const sessionId of resource.sessionIds) {
+    const session = watchSessions.get(sessionId);
+
+    if (session) {
+      session.ownsTorrent = false;
+      session.tempFolderPath = storagePolicy.tempFolderPath;
+    }
+  }
+
+  return resource;
+}
+
+function pauseTorrentForInactiveWatchResource(resource) {
+  if (
+    !resource?.downloadActive ||
+    watchResourceHasPlaybackUsers(resource) ||
+    resource.torrent.destroyed
+  ) {
+    return;
+  }
+
+  const monitor = downloadLogIntervals.get(resource.infoHash);
+
+  if (monitor?.torrent === resource.torrent && monitor.status === "paused") {
+    resource.torrent.pause();
+  }
+}
+
 async function copyTorrentFileToFolder(torrent, file, folderPath, destinationName) {
   const sourceRoot = path.resolve(torrent.path);
   const sourcePath = path.resolve(torrent.path, file.path);
@@ -442,6 +582,152 @@ async function removeTempFolder(folderPath) {
   }
 }
 
+function releaseDownloadTorrentRole(
+  torrent,
+  selectedFile,
+  storagePolicy = createUserDownloadStoragePolicy(),
+) {
+  if (!torrent) {
+    return Promise.resolve({ ok: true });
+  }
+
+  const existingFinalization = downloadTerminalPromises.get(torrent);
+
+  if (existingFinalization) {
+    return existingFinalization;
+  }
+
+  const finalize = async () => {
+    deselectDownloadContent(torrent, selectedFile);
+
+    const resource = getWatchTorrentResourceForTorrent(torrent);
+
+    if (resource) {
+      resource.downloadActive = false;
+      resource.lifetimeManaged = true;
+      resource.ownsTorrent = true;
+      applyStoragePolicy(resource, storagePolicy);
+
+      for (const sessionId of resource.sessionIds) {
+        const session = watchSessions.get(sessionId);
+
+        if (session) {
+          session.ownsTorrent = true;
+          session.tempFolderPath = storagePolicy.tempFolderPath;
+        }
+      }
+
+      if (watchResourceHasPlaybackUsers(resource) && !torrent.destroyed) {
+        torrent.resume();
+      }
+
+      await cleanupWatchTorrentResource(resource);
+
+      return {
+        ok: true,
+        retainedForWatch: watchResourceHasPlaybackUsers(resource),
+      };
+    }
+
+    let cleanupError = null;
+
+    try {
+      await destroyTorrent(torrent, storagePolicy.destroyStoreOnFinalRelease);
+    } catch (error) {
+      cleanupError = error;
+    }
+
+    if (storagePolicy.ownsTempFolder) {
+      try {
+        await removeTempFolder(storagePolicy.tempFolderPath);
+      } catch (error) {
+        cleanupError ??= error;
+      }
+    }
+
+    if (cleanupError) {
+      throw cleanupError;
+    }
+
+    return { ok: true, retainedForWatch: false };
+  };
+  const infoHash = torrent.infoHash;
+  const finalizationPromise = infoHash
+    ? runWithWatchInfoHashLock(infoHash, finalize)
+    : finalize();
+
+  downloadTerminalPromises.set(torrent, finalizationPromise);
+
+  return finalizationPromise;
+}
+
+function finalizeDownloadMonitor(progressMonitor, outcome) {
+  if (progressMonitor.finalizePromise) {
+    return progressMonitor.finalizePromise;
+  }
+
+  const finalizationPromise = (async () => {
+    progressMonitor.settled = true;
+    clearInterval(progressMonitor.interval);
+    progressMonitor.doneEmitter?.removeListener(
+      "done",
+      progressMonitor.handleDone,
+    );
+    progressMonitor.torrent.removeListener(
+      "error",
+      progressMonitor.handleError,
+    );
+
+    if (outcome.status === "complete") {
+      try {
+        if (progressMonitor.copyOnComplete) {
+          progressMonitor.reportProgress("saving", {
+            message: "Copying the finished file to your selected folder...",
+          });
+          await copyCompletedDownload(
+            progressMonitor.torrent,
+            progressMonitor.selectedFile,
+            progressMonitor.copyOnComplete.folderPath,
+          );
+        }
+
+        progressMonitor.reportProgress("complete", {
+          message: "Download complete.",
+        });
+      } catch (error) {
+        progressMonitor.reportProgress("error", {
+          message: error.message || "Could not finish this download.",
+        });
+        console.error("Could not finish completed download:", error);
+      }
+    } else {
+      progressMonitor.reportProgress(outcome.status, {
+        message: outcome.message,
+      });
+    }
+
+    clearDownloadTracking(progressMonitor.torrent.infoHash);
+
+    try {
+      await releaseDownloadTorrentRole(
+        progressMonitor.torrent,
+        progressMonitor.selectedFile,
+        progressMonitor.storagePolicy,
+      );
+    } catch (error) {
+      console.error("Could not clean up finished download:", error);
+    } finally {
+      finishActiveDownloadJob(progressMonitor.torrent.infoHash);
+    }
+
+    return { ok: true, status: outcome.status };
+  })();
+
+  progressMonitor.finalizePromise = finalizationPromise;
+
+  return finalizationPromise;
+}
+
 function startDownloadProgressLogs(
   torrent,
   webContents,
@@ -458,13 +744,25 @@ function startDownloadProgressLogs(
     monitor.magnetUri = options.magnetUri ?? monitor.magnetUri;
     monitor.webContents = webContents;
     monitor.selectedFile = selectedFile;
+
+    if (options.storagePolicy) {
+      monitor.storagePolicy = options.storagePolicy;
+    }
+
+    claimDownloadTorrentRole(torrent, monitor.storagePolicy);
     monitor.reportProgress();
-    return;
+    return monitor;
   }
 
+  const storagePolicy =
+    options.storagePolicy ?? createUserDownloadStoragePolicy();
   const progressMonitor = {
     copyOnComplete: options.copyOnComplete ?? null,
     destinationFolderPath: options.destinationFolderPath ?? "",
+    doneEmitter: selectedFile ?? torrent,
+    finalizePromise: null,
+    handleDone: null,
+    handleError: null,
     interval: null,
     magnetUri: options.magnetUri ?? torrent.magnetURI,
     message: options.message ?? "",
@@ -472,7 +770,7 @@ function startDownloadProgressLogs(
     selectedFile,
     settled: false,
     status: "downloading",
-    tempFolderPath: options.tempFolderPath ?? "",
+    storagePolicy,
     torrent,
     webContents,
   };
@@ -504,56 +802,25 @@ function startDownloadProgressLogs(
         message: progressMonitor.message,
         queueOrder: progressMonitor.queueOrder,
         queuePosition: 0,
-        staged: Boolean(progressMonitor.copyOnComplete),
+        staged: progressMonitor.storagePolicy.storeKind === "temp",
         ...details,
       },
     );
   };
-
-  const finishDownload = async () => {
-    if (progressMonitor.status === "canceled" || progressMonitor.settled) {
-      return;
-    }
-
-    progressMonitor.settled = true;
-
-    try {
-      if (progressMonitor.copyOnComplete) {
-        progressMonitor.reportProgress("saving", {
-          message: "Copying the finished file to your selected folder...",
-        });
-        await copyCompletedDownload(
-          torrent,
-          selectedFile,
-          progressMonitor.copyOnComplete.folderPath,
-        );
-      }
-
-      progressMonitor.reportProgress("complete", {
-        message: "Download complete. Seeding has stopped.",
-      });
-    } catch (error) {
-      progressMonitor.reportProgress("error", {
-        message: error.message || "Could not finish this download.",
-      });
-      console.error("Could not finish completed download:", error);
-    } finally {
-      clearDownloadTracking(torrent.infoHash);
-      const cleanupResults = await Promise.allSettled([
-        destroyTorrent(torrent, Boolean(progressMonitor.copyOnComplete)),
-        removeTempFolder(progressMonitor.tempFolderPath),
-      ]);
-
-      for (const result of cleanupResults) {
-        if (result.status === "rejected") {
-          console.error("Could not clean up completed download:", result.reason);
-        }
-      }
-
-      finishActiveDownloadJob(torrent.infoHash);
-    }
+  progressMonitor.handleDone = () => {
+    void finalizeDownloadMonitor(progressMonitor, {
+      status: "complete",
+    });
+  };
+  progressMonitor.handleError = (error) => {
+    console.error("Download error:", error);
+    void finalizeDownloadMonitor(progressMonitor, {
+      message: "The download stopped because of an error.",
+      status: "error",
+    });
   };
 
+  claimDownloadTorrentRole(torrent, storagePolicy);
   progressMonitor.reportProgress();
 
   progressMonitor.interval = setInterval(() => {
@@ -562,32 +829,14 @@ function startDownloadProgressLogs(
   downloadLogIntervals.set(key, progressMonitor);
 
   if (selectedFile?.done || (!selectedFile && torrent.done)) {
-    finishDownload();
-    return;
+    progressMonitor.handleDone();
+    return progressMonitor;
   }
 
-  (selectedFile ?? torrent).once("done", finishDownload);
-  torrent.once("error", (error) => {
-    if (progressMonitor.status === "canceled" || progressMonitor.settled) {
-      return;
-    }
+  progressMonitor.doneEmitter.once("done", progressMonitor.handleDone);
+  torrent.once("error", progressMonitor.handleError);
 
-    progressMonitor.settled = true;
-    progressMonitor.reportProgress("error", {
-      message: "The download stopped because of an error.",
-    });
-    console.error("Download error:", error);
-    clearDownloadTracking(torrent.infoHash);
-    destroyTorrent(torrent, Boolean(progressMonitor.copyOnComplete))
-      .catch((destroyError) => {
-        console.error("Could not clean up failed download:", destroyError);
-      })
-      .finally(() => {
-        removeTempFolder(progressMonitor.tempFolderPath).finally(() => {
-          finishActiveDownloadJob(torrent.infoHash);
-        });
-      });
-  });
+  return progressMonitor;
 }
 
 function getActiveDownloadMonitor(infoHash) {
@@ -601,48 +850,55 @@ function getActiveDownloadMonitor(infoHash) {
 async function cleanupAllDownloads() {
   const monitors = Array.from(downloadLogIntervals.values());
   const seenTorrents = new Set();
+  const startingJob = activeDownloadJob;
 
   queuedDownloads.splice(0, queuedDownloads.length);
 
-  if (activeDownloadJob) {
-    activeDownloadJob.cancelRequested = true;
+  if (startingJob) {
+    startingJob.cancelRequested = true;
+    startingJob.abortController.abort();
+    startingJob.cancelStart?.();
   }
-
-  downloadLogIntervals.clear();
-  downloadInfoHashes.clear();
-  downloadFileIndexes.clear();
 
   await Promise.allSettled(
     monitors.map(async (monitor) => {
-      if (monitor.interval) {
-        clearInterval(monitor.interval);
-      }
-
       if (!monitor.torrent || seenTorrents.has(monitor.torrent)) {
         return;
       }
 
       seenTorrents.add(monitor.torrent);
-      await destroyTorrent(monitor.torrent, Boolean(monitor.copyOnComplete));
-      await removeTempFolder(monitor.tempFolderPath);
+      await finalizeDownloadMonitor(monitor, {
+        message: "Download stopped while the app closed.",
+        status: "canceled",
+      });
     }),
   );
 
   if (
-    activeDownloadJob?.torrent &&
-    !seenTorrents.has(activeDownloadJob.torrent)
+    startingJob?.torrent &&
+    !seenTorrents.has(startingJob.torrent)
   ) {
-    await destroyTorrent(
-      activeDownloadJob.torrent,
-      Boolean(activeDownloadJob.tempFolderPath),
+    await releaseDownloadTorrentRole(
+      startingJob.torrent,
+      null,
+      startingJob.storagePolicy,
     );
-    await removeTempFolder(activeDownloadJob.tempFolderPath);
   }
 
+  if (startingJob?.startPromise) {
+    await waitForPromisesWithTimeout(
+      [startingJob.startPromise],
+      WATCH_TORRENT_DESTROY_TIMEOUT_MILLISECONDS,
+    );
+  }
+
+  downloadLogIntervals.clear();
+  downloadInfoHashes.clear();
+  downloadFileIndexes.clear();
   activeDownloadJob = null;
 }
 
-async function getLiveReleaseStats(release) {
+async function getLiveReleaseStats(release, forceRefresh = false) {
   const magnet = release.magnet_uri || release.magnet;
   const key = release.id ?? release.tosho_id ?? magnet;
 
@@ -658,7 +914,7 @@ async function getLiveReleaseStats(release) {
     const { infoHash, announce } = getMagnetInfo(magnet);
     const cachedStats = liveStatsCache.get(infoHash);
 
-    if (cachedStats?.expiresAt > Date.now()) {
+    if (!forceRefresh && cachedStats?.expiresAt > Date.now()) {
       return { ...cachedStats.value, key };
     }
 
@@ -736,6 +992,7 @@ function createWindow() {
     height: 800,
     autoHideMenuBar: true,
     backgroundColor: "#0f1012",
+    icon: path.join(__dirname, "..", "src", "assets", "cat-logo-icon.png"),
     titleBarStyle: "hidden",
     titleBarOverlay: {
       color: "#0f1012",
@@ -1028,35 +1285,85 @@ function convertSrtToWebVtt(subtitleText, linePercentage = 94) {
   );
 }
 
-async function readTorrentFileAsText(file) {
+async function readTorrentFileAsText(file, session) {
   const chunks = [];
+  const stream = file.createReadStream();
 
-  for await (const chunk of file.createReadStream()) {
-    chunks.push(Buffer.from(chunk));
+  session?.activeStreams?.add(stream);
+
+  try {
+    for await (const chunk of stream) {
+      chunks.push(Buffer.from(chunk));
+    }
+  } finally {
+    session?.activeStreams?.delete(stream);
+
+    if (typeof stream.destroy === "function" && !stream.destroyed) {
+      stream.destroy();
+    }
   }
 
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function inspectMediaStreams(inputUrl) {
-  const { stdout } = await execFileAsync(
-    ffprobePath,
-    [
-      "-v",
-      "error",
-      "-print_format",
-      "json",
-      "-show_streams",
-      "-show_format",
-      inputUrl,
-    ],
-    {
-      maxBuffer: 10 * 1024 * 1024,
-      windowsHide: true,
-    },
-  );
+function getWatchConsumerUrl(session, consumer) {
+  const consumerUrl = new URL(session.streamUrl);
 
-  return JSON.parse(stdout);
+  consumerUrl.searchParams.set("consumer", consumer);
+
+  return consumerUrl.toString();
+}
+
+async function inspectMediaStreams(session) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, MEDIA_PROBE_TIMEOUT_MILLISECONDS);
+
+  session.mediaProbeController = controller;
+
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobePath,
+      [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-show_format",
+        getWatchConsumerUrl(session, "probe"),
+      ],
+      {
+        maxBuffer: 10 * 1024 * 1024,
+        signal: controller.signal,
+        windowsHide: true,
+      },
+    );
+
+    return JSON.parse(stdout);
+  } catch (error) {
+    if (timedOut) {
+      throw new Error("Embedded subtitle inspection timed out");
+    }
+
+    if (controller.signal.aborted) {
+      const canceledError = new Error("Embedded subtitle inspection was canceled");
+
+      canceledError.code = "MEDIA_PROBE_CANCELED";
+      throw canceledError;
+    }
+
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+
+    if (session.mediaProbeController === controller) {
+      session.mediaProbeController = null;
+    }
+  }
 }
 
 function runFfmpegCapture(args, session, priority, cacheKey) {
@@ -1081,7 +1388,7 @@ function runFfmpegCapture(args, session, priority, cacheKey) {
       }
 
       settled = true;
-      session.subtitleProcesses.delete(processTask);
+      processTask.canceled = true;
       ffmpegProcess.kill();
 
       const timeoutError = new Error(
@@ -1105,22 +1412,24 @@ function runFfmpegCapture(args, session, priority, cacheKey) {
     });
 
     ffmpegProcess.on("error", (error) => {
+      session.subtitleProcesses.delete(processTask);
+
       if (!settled) {
         settled = true;
         clearTimeout(timeoutId);
-        session.subtitleProcesses.delete(processTask);
         reject(error);
       }
     });
 
     ffmpegProcess.on("close", (code) => {
+      session.subtitleProcesses.delete(processTask);
+
       if (settled) {
         return;
       }
 
       settled = true;
       clearTimeout(timeoutId);
-      session.subtitleProcesses.delete(processTask);
 
       if (processTask.canceled) {
         const canceledError = new Error("Subtitle prefetch was interrupted");
@@ -1196,6 +1505,17 @@ function cancelBackgroundSubtitleProcesses(session) {
     if (processTask.priority === "background") {
       processTask.canceled = true;
       processTask.process.kill();
+    }
+  }
+}
+
+function cancelAllSubtitleSegmentProcesses(session) {
+  for (const processTask of session.subtitleProcesses) {
+    processTask.canceled = true;
+    processTask.process.kill();
+
+    if (processTask.cacheKey) {
+      session.subtitleSegmentPromises.delete(processTask.cacheKey);
     }
   }
 }
@@ -1278,7 +1598,7 @@ async function extractEmbeddedSubtitleSegment(
         "-ss",
         String(fastSeekStart),
         "-i",
-        session.streamUrl,
+        getWatchConsumerUrl(session, "subtitle"),
         "-ss",
         String(accurateSeekSeconds),
         "-map",
@@ -1341,7 +1661,7 @@ async function extractEmbeddedSubtitles(session) {
 
   session.embeddedSubtitleStatus = "loading";
   session.embeddedSubtitlePromise = (async () => {
-    const probeData = await inspectMediaStreams(session.streamUrl);
+    const probeData = await inspectMediaStreams(session);
     const videoStream = (probeData.streams ?? []).find(
       (stream) => stream.codec_type === "video",
     );
@@ -1414,7 +1734,7 @@ async function extractEmbeddedSubtitles(session) {
   }
 }
 
-function getWatchSessionResponse(session) {
+function getWatchSessionResponse(session, leaseId = null, requestId = null) {
   const subtitles = sortSubtitlesByPreference([
     ...(session.subtitles ?? []),
     ...(session.embeddedSubtitles ?? []),
@@ -1427,13 +1747,21 @@ function getWatchSessionResponse(session) {
     fileName: session.fileName,
     fileSize: session.fileSize,
     fileComplete: session.selectedFile?.done ?? false,
+    fileDownloaded: session.selectedFile?.downloaded ?? 0,
     fileProgress: session.selectedFile?.progress ?? 0,
+    connectedSeeders: getConnectedSeederCount(session.torrent),
+    downloadSpeed: session.torrent.downloadSpeed ?? 0,
+    leaseId,
+    numPeers: session.torrent.numPeers ?? 0,
+    requestId,
     subtitles,
     embeddedSubtitleStatus: session.embeddedSubtitleStatus ?? "idle",
     mediaDuration: session.mediaDuration,
     subtitleSegmentDuration: SUBTITLE_SEGMENT_SECONDS,
     tempFolderPath: session.tempFolderPath,
     streamUrl: session.streamUrl,
+    uploaded: session.torrent.uploaded ?? 0,
+    uploadSpeed: session.torrent.uploadSpeed ?? 0,
   };
 }
 
@@ -1444,42 +1772,106 @@ function destroyTorrent(torrent, destroyStore) {
       return;
     }
 
-    torrent.destroy({ destroyStore }, (error) => {
+    let settled = false;
+    const finish = (error) => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      clearTimeout(timeoutId);
+
       if (error) {
         reject(error);
         return;
       }
 
       resolve();
-    });
+    };
+    const timeoutId = setTimeout(() => {
+      finish(new Error("Torrent cleanup timed out"));
+    }, WATCH_TORRENT_DESTROY_TIMEOUT_MILLISECONDS);
+
+    timeoutId.unref?.();
+
+    try {
+      torrent.destroy({ destroyStore }, finish);
+    } catch (error) {
+      finish(error);
+    }
   });
 }
 
-function closeServer(server) {
+function closeServer(server, sockets = new Set()) {
   return new Promise((resolve) => {
-    if (!server || !server.listening) {
+    if (!server) {
       resolve();
       return;
     }
 
-    server.close(() => {
+    let settled = false;
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      clearTimeout(timeoutId);
       resolve();
-    });
+    };
+    const timeoutId = setTimeout(() => {
+      server.closeAllConnections?.();
+
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+
+      finish();
+    }, WATCH_SERVER_CLOSE_TIMEOUT_MILLISECONDS);
+
+    timeoutId.unref?.();
+
+    for (const socket of sockets) {
+      if (!socket.destroyed) {
+        socket.end();
+      }
+    }
+
+    if (!server.listening) {
+      finish();
+      return;
+    }
+
+    server.close(finish);
+    server.closeIdleConnections?.();
   });
 }
 
 function sendWatchFileProgress(session) {
-  if (!session.webContents || session.webContents.isDestroyed()) {
-    return;
-  }
-
-  session.webContents.send("watch-file-progress", {
+  const payload = {
     complete: session.selectedFile.done,
+    connectedSeeders: getConnectedSeederCount(session.torrent),
+    downloadSpeed: session.torrent.downloadSpeed ?? 0,
     downloaded: session.selectedFile.downloaded,
+    fileIndex: session.fileIndex,
+    fileName: session.fileName,
+    fileSize: session.fileSize,
+    numPeers: session.torrent.numPeers ?? 0,
     progress: session.selectedFile.progress,
     sessionId: session.sessionId,
     totalSize: session.selectedFile.length,
-  });
+    uploaded: session.torrent.uploaded ?? 0,
+    uploadSpeed: session.torrent.uploadSpeed ?? 0,
+  };
+  const recipients = new Set(
+    Array.from(session.leases?.values() ?? [], (lease) => lease.webContents),
+  );
+
+  for (const webContents of recipients) {
+    if (webContents && !webContents.isDestroyed()) {
+      webContents.send("watch-file-progress", payload);
+    }
+  }
 }
 
 function startWatchFileProgress(session) {
@@ -1495,20 +1887,94 @@ function createWatchSessionId(infoHash, fileIndex) {
   return `watch-${infoHash}-${fileIndex}-${nextWatchSessionSerial}`;
 }
 
-function retainWatchSession(session, webContents) {
-  session.consumerCount = (session.consumerCount ?? 0) + 1;
-  session.webContents = webContents;
-  sendWatchFileProgress(session);
+function createWatchLeaseId(session) {
+  nextWatchLeaseSerial += 1;
+
+  return `lease-${session.sessionId}-${nextWatchLeaseSerial}`;
 }
 
-async function releaseWatchSession(sessionId) {
+function addWatchSessionLease(session, webContents) {
+  clearTimeout(session.idleCleanupTimer);
+  session.idleCleanupTimer = null;
+
+  const leaseId = createWatchLeaseId(session);
+  const lease = {
+    createdAt: Date.now(),
+    handleWebContentsDestroyed: null,
+    webContents,
+  };
+  const handleWebContentsDestroyed = () => {
+    void releaseWatchSession(session.sessionId, leaseId, null, {
+      immediate: true,
+    }).catch((error) => {
+      console.error(
+        `Could not release watch lease ${leaseId} after its window closed:`,
+        error,
+      );
+    });
+  };
+
+  lease.handleWebContentsDestroyed = handleWebContentsDestroyed;
+  session.leases.set(leaseId, lease);
+  webContents.once("destroyed", handleWebContentsDestroyed);
+  session.consumerCount = session.leases.size;
+  session.webContents = webContents;
+  sendWatchFileProgress(session);
+
+  return leaseId;
+}
+
+function getWatchLeaseIdForWebContents(session, webContents) {
+  if (!webContents) {
+    return null;
+  }
+
+  for (const [leaseId, lease] of session.leases) {
+    if (lease.webContents?.id === webContents.id) {
+      return leaseId;
+    }
+  }
+
+  return null;
+}
+
+async function releaseWatchSession(
+  sessionId,
+  leaseId,
+  webContents,
+  options = {},
+) {
   const session = watchSessions.get(sessionId);
 
   if (!session) {
     return { ok: true };
   }
 
-  session.consumerCount = Math.max(0, (session.consumerCount ?? 1) - 1);
+  let leaseToRelease = leaseId;
+
+  if (typeof leaseToRelease !== "string" || !leaseToRelease) {
+    leaseToRelease = getWatchLeaseIdForWebContents(session, webContents);
+  }
+
+  const lease = leaseToRelease ? session.leases.get(leaseToRelease) : null;
+
+  if (!lease) {
+    return { alreadyReleased: true, ok: true };
+  }
+
+  if (lease && webContents && lease.webContents?.id !== webContents.id) {
+    return { error: "Watch session lease was not found", ok: false };
+  }
+
+  if (leaseToRelease) {
+    lease.webContents?.removeListener(
+      "destroyed",
+      lease.handleWebContentsDestroyed,
+    );
+    session.leases.delete(leaseToRelease);
+  }
+
+  session.consumerCount = session.leases.size;
 
   if (session.consumerCount > 0) {
     return {
@@ -1517,97 +1983,522 @@ async function releaseWatchSession(sessionId) {
     };
   }
 
+  if (options.immediate) {
+    clearTimeout(session.idleCleanupTimer);
+    session.idleCleanupTimer = null;
+    return cleanupWatchSession(sessionId);
+  }
+
+  if (session.idleCleanupTimer) {
+    return {
+      alreadyReleased: true,
+      cleanupDelayMilliseconds: WATCH_IDLE_GRACE_MILLISECONDS,
+      retained: true,
+      ok: true,
+    };
+  }
+
+  clearTimeout(session.idleCleanupTimer);
+
+  session.idleCleanupTimer = setTimeout(() => {
+    cleanupWatchSession(sessionId).catch((error) => {
+      console.error(`Could not clean up watch session ${sessionId}:`, error);
+    });
+  }, WATCH_IDLE_GRACE_MILLISECONDS);
+  session.idleCleanupTimer.unref?.();
+
   return {
+    cleanupDelayMilliseconds: WATCH_IDLE_GRACE_MILLISECONDS,
     retained: true,
     ok: true,
   };
 }
 
-async function cleanupWatchSession(sessionId) {
+function destroyWatchSessionStreams(session) {
+  cancelSupersededPlayerStreams(session);
+
+  for (const stream of session.activeStreams) {
+    if (typeof stream.destroy === "function" && !stream.destroyed) {
+      stream.destroy();
+    }
+  }
+
+  session.activeStreams.clear();
+  session.playerStreams.clear();
+}
+
+function cancelWatchSessionProcesses(session) {
+  session.mediaProbeController?.abort();
+
+  for (const processTask of session.subtitleProcesses) {
+    processTask.canceled = true;
+    processTask.process.kill();
+  }
+}
+
+async function waitForPromisesWithTimeout(promises, timeoutMilliseconds) {
+  if (promises.length === 0) {
+    return;
+  }
+
+  let timeoutId = null;
+
+  await Promise.race([
+    Promise.allSettled(promises),
+    new Promise((resolve) => {
+      timeoutId = setTimeout(resolve, timeoutMilliseconds);
+      timeoutId.unref?.();
+    }),
+  ]);
+  clearTimeout(timeoutId);
+}
+
+async function cleanupWatchTorrentResource(resource) {
+  if (!resource) {
+    return { ok: true };
+  }
+
+  if (resource.cleanupPromise) {
+    return resource.cleanupPromise;
+  }
+
+  if (
+    resource.preparationCount > 0 ||
+    resource.sessionIds.size > 0 ||
+    resource.downloadActive
+  ) {
+    resource.cleanupRequested = true;
+    pauseTorrentForInactiveWatchResource(resource);
+    return { deferred: true, ok: true };
+  }
+
+  if (watchTorrentResources.get(resource.infoHash) === resource) {
+    watchTorrentResources.delete(resource.infoHash);
+  }
+
+  if (!resource.lifetimeManaged) {
+    return { ok: true };
+  }
+
+  const cleanupPromise = (async () => {
+    let cleanupError = null;
+
+    try {
+      await destroyTorrent(
+        resource.torrent,
+        resource.destroyStoreOnFinalRelease,
+      );
+    } catch (error) {
+      cleanupError = error;
+    }
+
+    if (resource.ownsTempFolder) {
+      try {
+        await removeTempFolder(resource.tempFolderPath);
+      } catch (error) {
+        cleanupError ??= error;
+      }
+    }
+
+    if (cleanupError) {
+      throw cleanupError;
+    }
+
+    return { ok: true };
+  })();
+
+  resource.cleanupPromise = cleanupPromise;
+  watchCleanupPromises.set(resource.infoHash, cleanupPromise);
+
+  try {
+    return await cleanupPromise;
+  } finally {
+    if (watchCleanupPromises.get(resource.infoHash) === cleanupPromise) {
+      watchCleanupPromises.delete(resource.infoHash);
+    }
+  }
+}
+
+async function cleanupWatchSession(sessionId, options = {}) {
+  const existingCleanup = watchSessionCleanupPromises.get(sessionId);
+
+  if (existingCleanup) {
+    return existingCleanup.promise;
+  }
+
   const session = watchSessions.get(sessionId);
 
   if (!session) {
     return { ok: true };
   }
 
+  if (session.cleanupPromise) {
+    return session.cleanupPromise;
+  }
+
   watchSessions.delete(sessionId);
+  session.resource?.sessionIds.delete(sessionId);
   clearInterval(session.watchProgressInterval);
+  clearTimeout(session.idleCleanupTimer);
 
-  const infoHash = session.torrent?.infoHash;
+  for (const lease of session.leases.values()) {
+    lease.webContents?.removeListener(
+      "destroyed",
+      lease.handleWebContentsDestroyed,
+    );
+  }
+
+  session.leases.clear();
+  session.consumerCount = 0;
+
   const cleanupPromise = (async () => {
-    for (const processTask of session.subtitleProcesses) {
-      processTask.canceled = true;
-      processTask.process.kill();
-    }
+    cancelWatchSessionProcesses(session);
+    destroyWatchSessionStreams(session);
 
-    await Promise.allSettled(
-      Array.from(session.subtitleSegmentPromises.values()).map(
+    clearPlaybackLookahead(session);
+
+    const pendingWork = [
+      ...Array.from(
+        session.subtitleSegmentPromises.values(),
         (request) => request.promise,
       ),
-    );
+    ];
 
-    await closeServer(session.server);
+    if (session.embeddedSubtitlePromise) {
+      pendingWork.push(session.embeddedSubtitlePromise);
+    }
+
+    await Promise.all([
+      closeServer(session.server, session.serverSockets),
+      waitForPromisesWithTimeout(
+        pendingWork,
+        WATCH_SERVER_CLOSE_TIMEOUT_MILLISECONDS,
+      ),
+    ]);
 
     if (session.savePromise) {
       await Promise.allSettled([session.savePromise]);
     }
 
-    if (session.ownsTorrent) {
-      await destroyTorrent(session.torrent, true);
-    }
+    session.server = null;
 
-    if (session.tempFolderPath) {
-      await removeTempFolder(session.tempFolderPath);
+    if (!options.skipResourceCleanup) {
+      await cleanupWatchTorrentResource(session.resource);
     }
 
     return { ok: true };
   })();
 
-  if (infoHash) {
-    watchCleanupPromises.set(infoHash, cleanupPromise);
-  }
+  session.cleanupPromise = cleanupPromise;
+  const cleanupRecord = {
+    infoHash: session.torrent?.infoHash ?? null,
+    promise: cleanupPromise,
+  };
+
+  watchSessionCleanupPromises.set(sessionId, cleanupRecord);
 
   try {
     return await cleanupPromise;
   } finally {
-    if (infoHash && watchCleanupPromises.get(infoHash) === cleanupPromise) {
-      watchCleanupPromises.delete(infoHash);
+    if (watchSessionCleanupPromises.get(sessionId) === cleanupRecord) {
+      watchSessionCleanupPromises.delete(sessionId);
     }
   }
 }
 
-async function promoteWatchSessionToDownload(session, webContents) {
-  watchSessions.delete(session.sessionId);
-  clearInterval(session.watchProgressInterval);
+async function promoteWatchSessionToDownload(
+  session,
+  webContents,
+  storagePolicy,
+) {
+  const resource = session.resource;
 
-  for (const processTask of session.subtitleProcesses) {
-    processTask.canceled = true;
-    processTask.process.kill();
+  if (resource) {
+    claimDownloadTorrentRole(resource.torrent, storagePolicy);
   }
 
-  await Promise.allSettled(
-    Array.from(session.subtitleSegmentPromises.values()).map(
-      (request) => request.promise,
-    ),
-  );
-  await closeServer(session.server);
-
-  session.consumerCount = 0;
-  session.server = null;
   session.webContents = webContents;
 
   return session;
 }
 
 async function cleanupAllWatchSessions() {
-  const sessionIds = Array.from(watchSessions.keys());
+  for (const preparation of watchPreparationRequests.values()) {
+    cancelWatchPreparationRequest(
+      preparation,
+      new Error("Watch preparation canceled during cleanup"),
+    );
+  }
 
-  await Promise.all(sessionIds.map((sessionId) => cleanupWatchSession(sessionId)));
-  await Promise.allSettled(Array.from(watchCleanupPromises.values()));
+  await Promise.allSettled(
+    Array.from(
+      watchPreparationRequests.values(),
+      (preparation) => preparation.completionPromise,
+    ).filter(Boolean),
+  );
+
+  const sessionIds = Array.from(watchSessions.keys());
+  const cleanupResults = await Promise.allSettled(
+    sessionIds.map((sessionId) => cleanupWatchSession(sessionId)),
+  );
+
+  cleanupResults.push(
+    ...(await Promise.allSettled(
+      Array.from(
+        watchSessionCleanupPromises.values(),
+        (cleanup) => cleanup.promise,
+      ),
+    )),
+  );
+  cleanupResults.push(
+    ...(await Promise.allSettled(
+      Array.from(watchTorrentResources.values(), (resource) =>
+        cleanupWatchTorrentResource(resource),
+      ),
+    )),
+  );
+  cleanupResults.push(
+    ...(await Promise.allSettled(Array.from(watchCleanupPromises.values()))),
+  );
+
+  const failure = cleanupResults.find((result) => result.status === "rejected");
+
+  if (failure) {
+    throw failure.reason;
+  }
 }
 
-function createWatchServer(sessionId, selectedFile, torrent) {
-  return http.createServer(async (request, response) => {
+function cancelSupersededPlayerStreams(session) {
+  for (const streamTask of Array.from(session.playerStreams)) {
+    streamTask.cancel();
+  }
+
+  session.playerStreams.clear();
+}
+
+function refreshWatchPeerDiscovery(session) {
+  if (
+    Date.now() - session.lastPeerDiscoveryRefreshAt <
+    WATCH_PEER_REFRESH_INTERVAL_MILLISECONDS
+  ) {
+    return;
+  }
+
+  session.lastPeerDiscoveryRefreshAt = Date.now();
+
+  try {
+    session.torrent.discovery?.tracker?.start?.();
+    session.torrent.discovery?.tracker?.update?.({ numwant: 80 });
+    session.torrent.discovery?._dhtAnnounce?.();
+  } catch {
+    // Peer discovery may already be shutting down; streaming can continue.
+  }
+}
+
+function clearPlaybackLookahead(session) {
+  const selection = session.playbackSelection;
+
+  session.playbackSelection = null;
+
+  if (
+    !selection ||
+    session.torrent.destroyed ||
+    typeof session.torrent._deselect !== "function"
+  ) {
+    return;
+  }
+
+  try {
+    session.torrent._deselect(
+      selection.startPiece,
+      selection.endPiece,
+      true,
+    );
+  } catch {
+    // A concurrent stream teardown may already have removed the selection.
+  }
+}
+
+function selectPlaybackLookahead(session, start, requestedEnd) {
+  const { selectedFile, torrent } = session;
+
+  if (
+    torrent.destroyed ||
+    typeof torrent._select !== "function" ||
+    typeof torrent._deselect !== "function" ||
+    !Number.isSafeInteger(torrent.pieceLength) ||
+    torrent.pieceLength <= 0 ||
+    !Array.isArray(torrent.pieces) ||
+    torrent.pieces.length === 0
+  ) {
+    return;
+  }
+
+  const pieceRange = calculatePlaybackPieceRange({
+    fileOffset: selectedFile.offset,
+    fileSize: selectedFile.length,
+    lookaheadBytes: WATCH_PLAYBACK_LOOKAHEAD_BYTES,
+    pieceCount: torrent.pieces.length,
+    pieceLength: torrent.pieceLength,
+    requestedEnd,
+    start,
+  });
+
+  if (!pieceRange) {
+    return;
+  }
+
+  const { endPiece, startPiece } = pieceRange;
+  const streamStartPiece = Math.floor(
+    (selectedFile.offset + start) / torrent.pieceLength,
+  );
+  const streamEndPiece = Math.min(
+    torrent.pieces.length - 1,
+    Math.floor(
+      (selectedFile.offset + requestedEnd) / torrent.pieceLength,
+    ),
+  );
+  const matchesStreamSelection =
+    streamStartPiece === startPiece && streamEndPiece === endPiece;
+  const previousSelection = session.playbackSelection;
+
+  if (
+    !matchesStreamSelection &&
+    previousSelection?.startPiece === startPiece &&
+    previousSelection?.endPiece === endPiece
+  ) {
+    refreshWatchPeerDiscovery(session);
+    return;
+  }
+
+  if (previousSelection) {
+    clearPlaybackLookahead(session);
+  }
+
+  session.playbackSelection = null;
+
+  if (matchesStreamSelection) {
+    try {
+      torrent.critical(startPiece, Math.min(endPiece, startPiece + 3));
+    } catch {
+      return;
+    }
+
+    refreshWatchPeerDiscovery(session);
+    return;
+  }
+
+  try {
+    torrent._select(
+      startPiece,
+      endPiece,
+      WATCH_PLAYBACK_PRIORITY,
+      null,
+      true,
+    );
+    torrent.critical(startPiece, Math.min(endPiece, startPiece + 3));
+    session.playbackSelection = { endPiece, startPiece };
+  } catch {
+    return;
+  }
+
+  refreshWatchPeerDiscovery(session);
+}
+
+function pipeWatchStream(session, request, response, stream, playerRange = null) {
+  const streamTask = {
+    cancel: null,
+    end: playerRange?.end ?? null,
+    request,
+    response,
+    socket: response.socket ?? request.socket ?? null,
+    start: playerRange?.start ?? null,
+    stream,
+  };
+  let cleanedUp = false;
+  const cleanup = () => {
+    if (cleanedUp) {
+      return;
+    }
+
+    cleanedUp = true;
+    stream.removeListener("close", handleStreamClose);
+    stream.removeListener("end", handleStreamEnd);
+    stream.removeListener("error", handleStreamError);
+    request.removeListener("aborted", handleRequestAborted);
+    response.removeListener("close", handleResponseClose);
+    response.removeListener("error", handleResponseError);
+    session.activeStreams.delete(stream);
+    session.playerStreams.delete(streamTask);
+  };
+  const destroyStream = () => {
+    if (typeof stream.destroy === "function" && !stream.destroyed) {
+      stream.destroy();
+    }
+  };
+  const cancel = () => {
+    const socket = response.socket ?? request.socket ?? streamTask.socket;
+
+    cleanup();
+    destroyStream();
+
+    if (!response.destroyed) {
+      response.destroy();
+    }
+
+    if (!request.destroyed) {
+      request.destroy();
+    }
+
+    if (socket && !socket.destroyed) {
+      socket.destroy();
+    }
+  };
+  const handleStreamClose = () => cleanup();
+  const handleStreamEnd = () => cleanup();
+  const handleStreamError = () => {
+    cleanup();
+
+    if (!response.destroyed) {
+      response.destroy();
+    }
+  };
+  const handleRequestAborted = () => {
+    cleanup();
+    destroyStream();
+
+    if (!response.destroyed) {
+      response.destroy();
+    }
+  };
+  const handleResponseClose = () => {
+    cleanup();
+    destroyStream();
+  };
+  const handleResponseError = () => {
+    cleanup();
+    destroyStream();
+  };
+
+  streamTask.cancel = cancel;
+  session.activeStreams.add(stream);
+
+  if (playerRange) {
+    session.playerStreams.add(streamTask);
+  }
+
+  stream.once("close", handleStreamClose);
+  stream.once("end", handleStreamEnd);
+  stream.once("error", handleStreamError);
+  request.once("aborted", handleRequestAborted);
+  response.once("close", handleResponseClose);
+  response.once("error", handleResponseError);
+  stream.pipe(response);
+}
+
+function createWatchServer(session) {
+  const { selectedFile, sessionId, torrent } = session;
+  const handleWatchRequest = async (request, response) => {
     const requestUrl = new URL(request.url, "http://127.0.0.1");
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
@@ -1659,7 +2550,7 @@ function createWatchServer(sessionId, selectedFile, torrent) {
           return;
         }
 
-        const subtitleText = await readTorrentFileAsText(subtitleFile);
+        const subtitleText = await readTorrentFileAsText(subtitleFile, session);
         const webVttText =
           subtitleFormat === "vtt"
             ? positionWebVttCues(subtitleText, linePercentage)
@@ -1703,6 +2594,8 @@ function createWatchServer(sessionId, selectedFile, torrent) {
     const fileSize = selectedFile.length;
     const contentType = getVideoContentType(selectedFile.name);
     const range = request.headers.range;
+    const isPlayerRequest =
+      requestUrl.searchParams.get("consumer") === "player";
 
     if (!range) {
       response.writeHead(200, {
@@ -1717,13 +2610,34 @@ function createWatchServer(sessionId, selectedFile, torrent) {
         return;
       }
 
-      selectedFile.createReadStream().pipe(response);
+      if (isPlayerRequest) {
+        cancelSupersededPlayerStreams(session);
+        clearPlaybackLookahead(session);
+      }
+
+      const stream = selectedFile.createReadStream();
+
+      if (isPlayerRequest) {
+        selectPlaybackLookahead(
+          session,
+          0,
+          fileSize - 1,
+        );
+      }
+
+      pipeWatchStream(
+        session,
+        request,
+        response,
+        stream,
+        isPlayerRequest ? { end: fileSize - 1, start: 0 } : null,
+      );
       return;
     }
 
-    const match = range.match(/^bytes=(\d*)-(\d*)$/);
+    const parsedRange = parseHttpByteRange(range, fileSize);
 
-    if (!match) {
+    if (!parsedRange) {
       response.writeHead(416, {
         ...corsHeaders,
         "Content-Range": `bytes */${fileSize}`,
@@ -1732,23 +2646,7 @@ function createWatchServer(sessionId, selectedFile, torrent) {
       return;
     }
 
-    const start = Number(match[1] || 0);
-    const end = match[2] ? Number(match[2]) : fileSize - 1;
-
-    if (
-      !Number.isFinite(start) ||
-      !Number.isFinite(end) ||
-      start < 0 ||
-      end >= fileSize ||
-      start > end
-    ) {
-      response.writeHead(416, {
-        ...corsHeaders,
-        "Content-Range": `bytes */${fileSize}`,
-      });
-      response.end();
-      return;
-    }
+    const { end, start } = parsedRange;
 
     response.writeHead(206, {
       ...corsHeaders,
@@ -1763,20 +2661,59 @@ function createWatchServer(sessionId, selectedFile, torrent) {
       return;
     }
 
+    if (isPlayerRequest) {
+      cancelSupersededPlayerStreams(session);
+      clearPlaybackLookahead(session);
+    }
+
     const stream = selectedFile.createReadStream({ start, end });
 
-    stream.on("error", () => {
-      response.end();
-    });
+    if (isPlayerRequest) {
+      selectPlaybackLookahead(session, start, end);
+    }
 
-    response.on("close", () => {
-      if (typeof stream.destroy === "function") {
-        stream.destroy();
+    pipeWatchStream(
+      session,
+      request,
+      response,
+      stream,
+      isPlayerRequest ? { end, start } : null,
+    );
+  };
+  const server = http.createServer((request, response) => {
+    void handleWatchRequest(request, response).catch((error) => {
+      console.error("Watch server request failed:", error);
+
+      if (response.destroyed || response.writableEnded) {
+        return;
       }
-    });
 
-    stream.pipe(response);
+      if (!response.headersSent) {
+        response.writeHead(500, {
+          "Access-Control-Allow-Origin": "*",
+          "Content-Type": "text/plain",
+        });
+        response.end("Could not stream the requested media");
+        return;
+      }
+
+      response.destroy();
+    });
   });
+
+  server.on("connection", (socket) => {
+    session.serverSockets.add(socket);
+    socket.once("close", () => {
+      session.serverSockets.delete(socket);
+    });
+  });
+  server.on("clientError", (error, socket) => {
+    if (!socket.destroyed) {
+      socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    }
+  });
+
+  return server;
 }
 
 ipcMain.handle("request-system-data", async (event, args) => {
@@ -1799,216 +2736,894 @@ ipcMain.handle("request-system-data", async (event, args) => {
   }
 });
 
-ipcMain.handle("start-watch-session", async (event, magnet, fileIndex) => {
-  if (!torrentClient) {
-    return { error: "WebTorrent client is not ready" };
+function runWithWatchInfoHashLock(infoHash, task, preparation = null) {
+  const previousLock = watchInfoHashLocks.get(infoHash) ?? Promise.resolve();
+  let releaseLock = null;
+  const currentLock = new Promise((resolve) => {
+    releaseLock = resolve;
+  });
+  const releaseCurrentLock = () => {
+    releaseLock();
+
+    if (watchInfoHashLocks.get(infoHash) === currentLock) {
+      watchInfoHashLocks.delete(infoHash);
+    }
+  };
+
+  return (async () => {
+    watchInfoHashLocks.set(infoHash, currentLock);
+
+    if (preparation) {
+      const lockResult = await Promise.race([
+        previousLock.then(() => ({ acquired: true })),
+        preparation.cancellationPromise.then((error) => ({
+          acquired: false,
+          error,
+        })),
+      ]);
+
+      if (!lockResult.acquired) {
+        previousLock.then(releaseCurrentLock);
+        throw lockResult.error;
+      }
+    } else {
+      await previousLock;
+    }
+
+    try {
+      return await task();
+    } finally {
+      releaseCurrentLock();
+    }
+  })();
+}
+
+function createWatchPreparationRequestId() {
+  nextWatchPreparationSerial += 1;
+
+  return `watch-preparation-${nextWatchPreparationSerial}`;
+}
+
+function getWatchPreparationRequestKey(webContentsId, requestId) {
+  return `${webContentsId}:${requestId}`;
+}
+
+function sendWatchPreparationStatus(preparation, status) {
+  const webContents = preparation?.webContents;
+
+  if (!webContents || webContents.isDestroyed()) {
+    return;
   }
 
-  if (typeof magnet !== "string" || !magnet.startsWith("magnet:?")) {
-    return { error: "Invalid magnet URI" };
+  webContents.send("watch-preparation-status", {
+    requestId: preparation.requestId,
+    ...status,
+  });
+}
+
+function createWatchPreparationCanceledError(message = "Watch preparation canceled") {
+  const error = new Error(message);
+
+  error.code = "WATCH_PREPARATION_CANCELED";
+
+  return error;
+}
+
+function cancelWatchPreparationRequest(preparation, reason) {
+  if (!preparation || preparation.canceled) {
+    return false;
   }
 
-  const requestedFileIndex =
-    fileIndex === undefined || fileIndex === null ? null : Number(fileIndex);
+  const cancellationError =
+    reason instanceof Error
+      ? reason
+      : createWatchPreparationCanceledError();
 
-  if (
-    requestedFileIndex !== null &&
-    (!Number.isInteger(requestedFileIndex) || requestedFileIndex < 0)
-  ) {
-    return { error: "Invalid watch file index" };
+  cancellationError.code ??= "WATCH_PREPARATION_CANCELED";
+  preparation.canceled = true;
+  preparation.cancelError = cancellationError;
+  preparation.resolveCancellation?.(cancellationError);
+  preparation.abortController.abort();
+  preparation.cancelStartup?.(cancellationError);
+
+  return true;
+}
+
+function throwIfWatchPreparationCanceled(preparation) {
+  if (preparation.canceled) {
+    throw (
+      preparation.cancelError ??
+      createWatchPreparationCanceledError()
+    );
+  }
+}
+
+function eagerlyCleanupIdleWatchSessions(nextInfoHash) {
+  for (const session of watchSessions.values()) {
+    if (
+      session.torrent?.infoHash !== nextInfoHash &&
+      session.leases.size === 0
+    ) {
+      cleanupWatchSession(session.sessionId).catch((error) => {
+        console.error(
+          `Could not eagerly clean up watch session ${session.sessionId}:`,
+          error,
+        );
+      });
+    }
+  }
+}
+
+function waitForTorrentReadyForPreparation(torrent, preparation) {
+  if (torrent.ready) {
+    return Promise.resolve(torrent);
   }
 
-  let infoHash = null;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timeoutId);
+      torrent.removeListener("ready", handleReady);
+      torrent.removeListener("error", handleError);
 
-  try {
-    infoHash = getMagnetInfo(magnet).infoHash;
-  } catch (error) {
-    return { error: error.message };
-  }
+      if (preparation.cancelStartup === handleCancel) {
+        preparation.cancelStartup = null;
+      }
+    };
+    const finish = (error) => {
+      if (settled) {
+        return;
+      }
 
-  const previousStart = watchSessionStartQueue;
-  let finishStart = null;
+      settled = true;
+      cleanup();
 
-  watchSessionStartQueue = new Promise((resolve) => {
-    finishStart = resolve;
+      if (error) {
+        reject(error);
+      } else {
+        resolve(torrent);
+      }
+    };
+    const handleReady = () => finish();
+    const handleError = (error) => finish(error);
+    const handleCancel = (error) =>
+      finish(error ?? createWatchPreparationCanceledError());
+    const timeoutId = setTimeout(() => {
+      finish(new Error("Torrent metadata timed out. Try again in a moment."));
+    }, TORRENT_METADATA_TIMEOUT_MILLISECONDS);
+
+    timeoutId.unref?.();
+    preparation.cancelStartup = handleCancel;
+    torrent.once("ready", handleReady);
+    torrent.once("error", handleError);
+
+    if (preparation.canceled) {
+      handleCancel(preparation.cancelError);
+    }
+  });
+}
+
+async function addWatchTorrentSource(
+  preparation,
+  source,
+  torrentOptions,
+  infoHash,
+  timeoutMilliseconds,
+) {
+  throwIfWatchPreparationCanceled(preparation);
+
+  const startup = addTorrentWithCancellation({
+    client: torrentClient,
+    destroyTorrent: (addedTorrent) => destroyTorrent(addedTorrent, true),
+    options: torrentOptions,
+    source,
+    timeoutMs: timeoutMilliseconds,
+    validateTorrent: (readyTorrent) => {
+      if (readyTorrent.infoHash?.toLowerCase() !== infoHash) {
+        throw new Error("Torrent metadata did not match the selected release");
+      }
+    },
   });
 
-  await previousStart;
+  preparation.cancelStartup = startup.cancel;
 
   try {
-    const pendingCleanup = watchCleanupPromises.get(infoHash);
+    const readyTorrent = await startup.promise;
+
+    if (!readyTorrent.ready) {
+      await waitForTorrentReadyForPreparation(readyTorrent, preparation);
+    }
+
+    if (preparation.canceled) {
+      if (readyTorrent === startup.torrent) {
+        await destroyTorrent(readyTorrent, true).catch(() => {});
+      }
+
+      throwIfWatchPreparationCanceled(preparation);
+    }
+
+    return {
+      ownsTorrent: readyTorrent === startup.torrent,
+      torrent: readyTorrent,
+    };
+  } finally {
+    if (preparation.cancelStartup === startup.cancel) {
+      preparation.cancelStartup = null;
+    }
+  }
+}
+
+async function createOwnedWatchTorrent(
+  preparation,
+  magnet,
+  infoHash,
+  tempFolderPath,
+  torrentUrl,
+) {
+  const announce = getMagnetInfo(magnet).announce;
+  const torrentOptions = {
+    announce,
+    deselect: true,
+    destroyStoreOnDestroy: true,
+    path: tempFolderPath,
+  };
+  const cachedMetadata = torrentMetadataCache.get(infoHash);
+  const cachedTorrentFile =
+    cachedMetadata?.expiresAt > Date.now()
+      ? cachedMetadata.torrentFile
+      : null;
+  let lastError = null;
+  const trySource = async (source, timeoutMilliseconds) => {
+    try {
+      return await addWatchTorrentSource(
+        preparation,
+        source,
+        torrentOptions,
+        infoHash,
+        timeoutMilliseconds,
+      );
+    } catch (error) {
+      throwIfWatchPreparationCanceled(preparation);
+      lastError = error;
+      return null;
+    }
+  };
+
+  if (cachedTorrentFile) {
+    const cachedTorrentResult = await trySource(
+      Buffer.from(cachedTorrentFile),
+      TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS,
+    );
+
+    if (cachedTorrentResult) {
+      return cachedTorrentResult;
+    }
+  }
+
+  if (torrentUrl) {
+    sendWatchPreparationStatus(preparation, {
+      message: "Downloading the torrent file...",
+      tone: "info",
+    });
+
+    try {
+      const torrentFile = await fetchTorrentFile(
+        torrentUrl,
+        preparation.abortController.signal,
+      );
+      const fetchedTorrentResult = await trySource(
+        torrentFile,
+        TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS,
+      );
+
+      if (fetchedTorrentResult) {
+        return fetchedTorrentResult;
+      }
+
+      sendWatchPreparationStatus(preparation, {
+        message: `Could not use the direct torrent file (${lastError?.message ?? "unknown error"}). Trying the magnet link instead; peer discovery can take up to 90 seconds.`,
+        tone: "warning",
+      });
+    } catch (error) {
+      throwIfWatchPreparationCanceled(preparation);
+      lastError = error;
+      console.warn(`Could not use watch torrent file URL: ${error.message}`);
+      sendWatchPreparationStatus(preparation, {
+        message: `Could not use the direct torrent file (${error.message}). Trying the magnet link instead; peer discovery can take up to 90 seconds.`,
+        tone: "warning",
+      });
+    }
+  } else {
+    sendWatchPreparationStatus(preparation, {
+      message:
+        "Connecting through the magnet link. Peer discovery can take up to 90 seconds.",
+      tone: "info",
+    });
+  }
+
+  const magnetTorrentResult = await trySource(
+    magnet,
+    TORRENT_METADATA_TIMEOUT_MILLISECONDS,
+  );
+
+  if (magnetTorrentResult) {
+    return magnetTorrentResult;
+  }
+
+  throw lastError ?? new Error("Could not prepare torrent metadata");
+}
+
+async function acquireWatchTorrentResource(
+  preparation,
+  magnet,
+  infoHash,
+  torrentUrl,
+) {
+  const pendingCleanup = watchCleanupPromises.get(infoHash);
+
+  if (pendingCleanup) {
+    await pendingCleanup;
+  }
+
+  throwIfWatchPreparationCanceled(preparation);
+
+  let resource = watchTorrentResources.get(infoHash);
+
+  if (resource && !resource.torrent.destroyed) {
+    resource.preparationCount += 1;
+
+    if (resource.downloadActive && resource.torrent.paused) {
+      resource.torrent.resume();
+    }
+
+    return resource;
+  }
+
+  if (resource) {
+    watchTorrentResources.delete(infoHash);
+  }
+
+  let torrent = await torrentClient.get(magnet);
+  const isDownloadTorrent = Boolean(
+    torrent &&
+      (downloadInfoHashes.has(torrent.infoHash || infoHash) ||
+        activeDownloadJob?.torrent === torrent),
+  );
+
+  if (torrent && isDownloadTorrent) {
+    await waitForTorrentReadyForPreparation(torrent, preparation);
+    throwIfWatchPreparationCanceled(preparation);
+
+    const storagePolicy = getDownloadStoragePolicyForTorrent(torrent);
+
+    resource = {
+      cleanupPromise: null,
+      cleanupRequested: false,
+      downloadActive: true,
+      infoHash,
+      lifetimeManaged: true,
+      ownsTorrent: false,
+      preparationCount: 1,
+      sessionIds: new Set(),
+      torrent,
+    };
+    applyStoragePolicy(resource, storagePolicy);
+    watchTorrentResources.set(infoHash, resource);
+    torrent.resume();
+
+    return resource;
+  }
+
+  if (torrent) {
+    await destroyTorrent(torrent, false);
+    torrent = null;
+  }
+
+  throwIfWatchPreparationCanceled(preparation);
+
+  const tempFolderPath = path.join(
+    os.tmpdir(),
+    "nyaanime-watch",
+    `watch-${infoHash}`,
+  );
+
+  await fs.mkdir(tempFolderPath, { recursive: true });
+
+  try {
+    const addedTorrentResult = await createOwnedWatchTorrent(
+      preparation,
+      magnet,
+      infoHash,
+      tempFolderPath,
+      torrentUrl,
+    );
+    const readyTorrent = addedTorrentResult.torrent;
+    const readyTorrentIsDownload = Boolean(
+      downloadInfoHashes.has(readyTorrent.infoHash || infoHash) ||
+        activeDownloadJob?.torrent === readyTorrent,
+    );
+    const ownsReadyTorrent = Boolean(
+      addedTorrentResult.ownsTorrent && !readyTorrentIsDownload,
+    );
+    const storagePolicy = readyTorrentIsDownload
+      ? getDownloadStoragePolicyForTorrent(readyTorrent)
+      : ownsReadyTorrent
+        ? createTemporaryDownloadStoragePolicy(tempFolderPath)
+        : createUserDownloadStoragePolicy();
+
+    torrent = readyTorrent;
+
+    if (
+      !ownsReadyTorrent &&
+      (!readyTorrent.path ||
+        path.resolve(readyTorrent.path) !== path.resolve(tempFolderPath))
+    ) {
+      await removeTempFolder(tempFolderPath).catch(() => {});
+    }
+
+    cacheTorrentMetadata(torrent);
+    resource = {
+      cleanupPromise: null,
+      cleanupRequested: false,
+      downloadActive: readyTorrentIsDownload,
+      infoHash,
+      lifetimeManaged: ownsReadyTorrent || readyTorrentIsDownload,
+      ownsTorrent: ownsReadyTorrent,
+      preparationCount: 1,
+      sessionIds: new Set(),
+      torrent,
+    };
+    applyStoragePolicy(resource, storagePolicy);
+    watchTorrentResources.set(infoHash, resource);
+
+    if (readyTorrentIsDownload && readyTorrent.paused) {
+      readyTorrent.resume();
+    }
+
+    return resource;
+  } catch (error) {
+    await removeTempFolder(tempFolderPath).catch(() => {});
+    throw error;
+  }
+}
+
+async function releaseWatchResourcePreparation(resource) {
+  if (!resource) {
+    return;
+  }
+
+  resource.preparationCount = Math.max(0, resource.preparationCount - 1);
+
+  if (resource.preparationCount === 0 && resource.sessionIds.size === 0) {
+    await cleanupWatchTorrentResource(resource);
+  }
+}
+
+function getWatchExternalSubtitles(session, origin) {
+  const videoFileCount = session.torrent.files.filter((file) =>
+    isVideoFileName(file.name),
+  ).length;
+
+  return session.torrent.files
+    .map((file, index) => {
+      const format = getSubtitleFormat(file.name);
+
+      if (
+        !format ||
+        !isSubtitleAssociatedWithVideo(
+          file,
+          session.selectedFile,
+          videoFileCount,
+        )
+      ) {
+        return null;
+      }
+
+      const supported = isBrowserSubtitleFormat(format);
+
+      return {
+        default: false,
+        format,
+        forced: /\bforced\b/i.test(file.name),
+        id: `${session.sessionId}-subtitle-${index}`,
+        index,
+        label: file.name,
+        language: getSubtitleLanguageFromName(file.name),
+        name: file.name,
+        source: "external",
+        supported,
+        url: supported
+          ? `${origin}/subtitle/${session.sessionId}/${index}`
+          : null,
+      };
+    })
+    .filter(Boolean);
+}
+
+async function listenWatchServer(server) {
+  await new Promise((resolve, reject) => {
+    const handleError = (error) => {
+      server.removeListener("listening", handleListening);
+      reject(error);
+    };
+    const handleListening = () => {
+      server.removeListener("error", handleError);
+      resolve();
+    };
+
+    server.once("error", handleError);
+    server.once("listening", handleListening);
+    server.listen(0, "127.0.0.1");
+  });
+}
+
+function resolveWatchFileIndex(torrent, requestedFileIndex) {
+  return (
+    requestedFileIndex ??
+    torrent.files.findIndex((file) => isVideoFileName(file.name))
+  );
+}
+
+async function createWatchSession(
+  preparation,
+  resource,
+  requestedFileIndex,
+  webContents,
+) {
+  const { infoHash, torrent } = resource;
+  const selectedFileIndex = resolveWatchFileIndex(
+    torrent,
+    requestedFileIndex,
+  );
+  const selectedFile = torrent.files[selectedFileIndex];
+
+  if (!selectedFile || !isVideoFileName(selectedFile.name)) {
+    throw new Error("Selected watch file was not found");
+  }
+
+  const idleSessionIds = Array.from(watchSessions.values())
+    .filter(
+      (session) =>
+        session.torrent?.infoHash === infoHash &&
+        session.leases.size === 0 &&
+        (preparation.forceRecreate ||
+          session.fileIndex !== selectedFileIndex),
+    )
+    .map((session) => session.sessionId);
+
+  await Promise.all(
+    idleSessionIds.map((sessionId) => cleanupWatchSession(sessionId)),
+  );
+  throwIfWatchPreparationCanceled(preparation);
+
+  const sessionId = createWatchSessionId(infoHash, selectedFileIndex);
+  const session = {
+    activeStreams: new Set(),
+    cleanupPromise: null,
+    consumerCount: 0,
+    embeddedSubtitlePromise: null,
+    embeddedSubtitleStatus: "idle",
+    embeddedSubtitles: [],
+    fileIndex: selectedFileIndex,
+    fileName: selectedFile.name,
+    fileSize: selectedFile.length,
+    idleCleanupTimer: null,
+    leases: new Map(),
+    lastPeerDiscoveryRefreshAt: 0,
+    mediaDuration: null,
+    mediaProbeController: null,
+    origin: null,
+    ownsTorrent: resource.ownsTorrent,
+    playbackSelection: null,
+    playerStreams: new Set(),
+    resource,
+    savePromise: null,
+    savedFilePath: null,
+    selectedFile,
+    server: null,
+    serverSockets: new Set(),
+    sessionId,
+    streamUrl: null,
+    subtitles: [],
+    subtitleProcesses: new Set(),
+    subtitleSegmentCache: new Map(),
+    subtitleSegmentPromises: new Map(),
+    tempFolderPath: resource.tempFolderPath,
+    torrent,
+    watchProgressInterval: null,
+    webContents,
+  };
+
+  resource.sessionIds.add(sessionId);
+  watchSessions.set(sessionId, session);
+
+  try {
+    session.server = createWatchServer(session);
+    await listenWatchServer(session.server);
+    throwIfWatchPreparationCanceled(preparation);
+
+    const address = session.server.address();
+
+    if (!address || typeof address === "string") {
+      throw new Error("Could not open the local watch server");
+    }
+
+    session.origin = `http://127.0.0.1:${address.port}`;
+    session.streamUrl =
+      `${session.origin}/watch/${sessionId}?consumer=player`;
+    session.subtitles = getWatchExternalSubtitles(session, session.origin);
+
+    const leaseId = addWatchSessionLease(session, webContents);
+
+    startWatchFileProgress(session);
+
+    return getWatchSessionResponse(
+      session,
+      leaseId,
+      preparation.requestId,
+    );
+  } catch (error) {
+    await cleanupWatchSession(sessionId);
+    throw error;
+  }
+}
+
+async function replaceWatchLeasesForWebContents(infoHash, webContents) {
+  const releases = [];
+
+  for (const session of watchSessions.values()) {
+    if (session.torrent?.infoHash !== infoHash) {
+      continue;
+    }
+
+    for (const [leaseId, lease] of session.leases) {
+      if (lease.webContents?.id === webContents.id) {
+        releases.push(
+          releaseWatchSession(
+            session.sessionId,
+            leaseId,
+            webContents,
+            { immediate: true },
+          ),
+        );
+      }
+    }
+  }
+
+  await Promise.all(releases);
+}
+
+async function prepareWatchSession(
+  preparation,
+  magnet,
+  requestedFileIndex,
+  webContents,
+  torrentUrl,
+) {
+  const startingDownload =
+    activeDownloadJob?.infoHash === preparation.infoHash &&
+    !downloadInfoHashes.has(preparation.infoHash)
+      ? activeDownloadJob.startPromise
+      : null;
+
+  if (startingDownload) {
+    const startResult = await Promise.race([
+      startingDownload.then(
+        () => ({ canceled: false }),
+        () => ({ canceled: false }),
+      ),
+      preparation.cancellationPromise.then((error) => ({
+        canceled: true,
+        error,
+      })),
+    ]);
+
+    if (startResult.canceled) {
+      throw startResult.error;
+    }
+  }
+
+  return runWithWatchInfoHashLock(preparation.infoHash, async () => {
+    throwIfWatchPreparationCanceled(preparation);
+
+    const pendingCleanup = watchCleanupPromises.get(preparation.infoHash);
 
     if (pendingCleanup) {
-      try {
-        await pendingCleanup;
-      } catch (error) {
-        return {
-          error: `Could not finish the previous watch session: ${error.message}`,
-        };
+      await pendingCleanup;
+    }
+
+    throwIfWatchPreparationCanceled(preparation);
+
+    if (preparation.forceRecreate) {
+      await replaceWatchLeasesForWebContents(
+        preparation.infoHash,
+        webContents,
+      );
+      throwIfWatchPreparationCanceled(preparation);
+    }
+
+    if (!preparation.forceRecreate) {
+      const existingSession = Array.from(watchSessions.values()).find(
+        (session) => {
+          if (session.torrent?.infoHash !== preparation.infoHash) {
+            return false;
+          }
+
+          return (
+            session.fileIndex ===
+            resolveWatchFileIndex(session.torrent, requestedFileIndex)
+          );
+        },
+      );
+
+      if (existingSession) {
+        const leaseId = addWatchSessionLease(existingSession, webContents);
+
+        return getWatchSessionResponse(
+          existingSession,
+          leaseId,
+          preparation.requestId,
+        );
       }
     }
 
-    const existingSession = Array.from(watchSessions.values()).find(
-      (session) =>
-        session.torrent?.infoHash === infoHash &&
-        (requestedFileIndex === null ||
-          session.fileIndex === requestedFileIndex),
-    );
+    let resource = null;
 
-    if (existingSession) {
-      retainWatchSession(existingSession, event.sender);
+    try {
+      resource = await acquireWatchTorrentResource(
+        preparation,
+        magnet,
+        preparation.infoHash,
+        torrentUrl,
+      );
 
-      return getWatchSessionResponse(existingSession);
+      return await createWatchSession(
+        preparation,
+        resource,
+        requestedFileIndex,
+        webContents,
+      );
+    } finally {
+      await releaseWatchResourcePreparation(resource);
+    }
+  }, preparation);
+}
+
+ipcMain.handle(
+  "start-watch-session",
+  async (event, magnet, fileIndex, options = {}) => {
+    if (!torrentClient) {
+      return { error: "WebTorrent client is not ready" };
     }
 
-    const tempFolderPath = path.join(
-      os.tmpdir(),
-      "nyaanime-watch",
-      `watch-${infoHash}`,
-    );
+    if (typeof magnet !== "string" || !magnet.startsWith("magnet:?")) {
+      return { error: "Invalid magnet URI" };
+    }
 
-    await fs.mkdir(tempFolderPath, { recursive: true });
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      return { error: "Invalid watch preparation options" };
+    }
 
-    const existingTorrent = await torrentClient.get(magnet);
-    let torrent = existingTorrent;
-    let ownsTorrent = false;
+    const requestedFileIndex =
+      fileIndex === undefined || fileIndex === null ? null : Number(fileIndex);
 
     if (
-      torrent &&
-      !downloadInfoHashes.has(torrent.infoHash || infoHash) &&
-      activeDownloadJob?.infoHash !== infoHash
+      requestedFileIndex !== null &&
+      (!Number.isInteger(requestedFileIndex) || requestedFileIndex < 0)
     ) {
-      await destroyTorrent(torrent, false);
-      torrent = null;
+      return { error: "Invalid watch file index" };
     }
 
-    if (!torrent) {
-      torrent = await new Promise((resolve) => {
-        torrentClient.add(
-          magnet,
-          {
-            announce: ADDITIONAL_TRACKERS,
-            deselect: true,
-            destroyStoreOnDestroy: true,
-            path: tempFolderPath,
-          },
-          resolve,
-        );
-      });
-      ownsTorrent = true;
+    let infoHash = null;
+
+    try {
+      infoHash = getMagnetInfo(magnet).infoHash;
+    } catch (error) {
+      return { error: error.message };
     }
 
-    await waitForTorrentReady(torrent);
-    cacheTorrentMetadata(torrent);
+    const requestId =
+      options.requestId === undefined
+        ? createWatchPreparationRequestId()
+        : options.requestId;
 
-    const selectedFileIndex =
-      requestedFileIndex ??
-      torrent.files.findIndex((file) => isVideoFileName(file.name));
-    const selectedFile = torrent.files[selectedFileIndex];
-
-    if (!selectedFile) {
-      return { error: "Selected watch file was not found" };
+    if (
+      typeof requestId !== "string" ||
+      !requestId ||
+      requestId.length > 200
+    ) {
+      return { error: "Invalid watch preparation request ID" };
     }
 
-    const sessionId = createWatchSessionId(infoHash, selectedFileIndex);
-
-    const server = createWatchServer(sessionId, selectedFile, torrent);
-
-    await new Promise((resolve) => {
-      server.listen(0, "127.0.0.1", resolve);
-    });
-
-    const address = server.address();
-    const origin = `http://127.0.0.1:${address.port}`;
-    const streamUrl = `${origin}/watch/${sessionId}`;
-    const videoFileCount = torrent.files.filter((file) =>
-      isVideoFileName(file.name),
-    ).length;
-    const subtitles = torrent.files
-      .map((file, index) => {
-        const format = getSubtitleFormat(file.name);
-
-        if (
-          !format ||
-          !isSubtitleAssociatedWithVideo(file, selectedFile, videoFileCount)
-        ) {
-          return null;
-        }
-
-        const supported = isBrowserSubtitleFormat(format);
-        const language = getSubtitleLanguageFromName(file.name);
-
-        return {
-          default: false,
-          format,
-          forced: /\bforced\b/i.test(file.name),
-          id: `${sessionId}-subtitle-${index}`,
-          index,
-          label: file.name,
-          language,
-          name: file.name,
-          source: "external",
-          supported,
-          url: supported
-            ? `http://127.0.0.1:${address.port}/subtitle/${sessionId}/${index}`
-            : null,
-        };
-      })
-      .filter(Boolean);
-
-    const preferredSidecar = sortSubtitlesByPreference(subtitles).find(
-      (subtitle) => subtitle.supported,
+    const requestKey = getWatchPreparationRequestKey(
+      event.sender.id,
+      requestId,
     );
-    const preferredSubtitleFile = preferredSidecar
-      ? torrent.files[preferredSidecar.index]
-      : null;
 
-    if (preferredSubtitleFile && !preferredSubtitleFile.done) {
-      preferredSubtitleFile.select(20);
-      preferredSubtitleFile.once("done", () => {
-        if (!torrent.destroyed) {
-          preferredSubtitleFile.deselect();
-        }
-      });
+    if (watchPreparationRequests.has(requestKey)) {
+      return {
+        error: "This watch preparation request is already running",
+        requestId,
+      };
     }
 
-    const session = {
-      sessionId,
-      torrent,
-      fileIndex: selectedFileIndex,
-      fileName: selectedFile.name,
-      fileSize: selectedFile.length,
-      embeddedSubtitleStatus: "idle",
-      embeddedSubtitles: [],
-      consumerCount: 1,
-      mediaDuration: null,
-      origin,
-      ownsTorrent,
-      server,
-      selectedFile,
-      savePromise: null,
-      savedFilePath: null,
-      streamUrl,
-      subtitles,
-      subtitleProcesses: new Set(),
-      subtitleSegmentCache: new Map(),
-      subtitleSegmentPromises: new Map(),
-      tempFolderPath,
-      watchProgressInterval: null,
+    let resolveCancellation = null;
+    const cancellationPromise = new Promise((resolve) => {
+      resolveCancellation = resolve;
+    });
+    const preparation = {
+      abortController: new AbortController(),
+      canceled: false,
+      cancelError: null,
+      cancelStartup: null,
+      cancellationPromise,
+      completionPromise: null,
+      forceRecreate: Boolean(options.forceRecreate),
+      infoHash,
+      requestId,
+      requestKey,
+      resolveCancellation,
       webContents: event.sender,
+      webContentsId: event.sender.id,
+    };
+    const handleSenderDestroyed = () => {
+      cancelWatchPreparationRequest(
+        preparation,
+        createWatchPreparationCanceledError(
+          "Watch preparation canceled because the window closed",
+        ),
+      );
     };
 
-    watchSessions.set(sessionId, session);
-    startWatchFileProgress(session);
+    watchPreparationRequests.set(requestKey, preparation);
+    event.sender.once("destroyed", handleSenderDestroyed);
+    eagerlyCleanupIdleWatchSessions(infoHash);
 
-    extractEmbeddedSubtitles(session).catch(() => {
-      session.embeddedSubtitleStatus = "error";
-    });
+    preparation.completionPromise = prepareWatchSession(
+      preparation,
+      magnet,
+      requestedFileIndex,
+      event.sender,
+      options.torrentUrl,
+    );
 
-    return getWatchSessionResponse(session);
-  } finally {
-    finishStart();
+    try {
+      return await preparation.completionPromise;
+    } catch (error) {
+      return {
+        canceled: error.code === "WATCH_PREPARATION_CANCELED",
+        error: error.message,
+        requestId,
+      };
+    } finally {
+      event.sender.removeListener("destroyed", handleSenderDestroyed);
+
+      if (watchPreparationRequests.get(requestKey) === preparation) {
+        watchPreparationRequests.delete(requestKey);
+      }
+    }
+  },
+);
+
+ipcMain.handle("cancel-watch-preparation", (event, requestId) => {
+  if (typeof requestId !== "string" || !requestId) {
+    return { error: "Invalid watch preparation request ID", ok: false };
   }
+
+  const preparation = watchPreparationRequests.get(
+    getWatchPreparationRequestKey(event.sender.id, requestId),
+  );
+
+  if (!preparation) {
+    return { ok: true };
+  }
+
+  cancelWatchPreparationRequest(
+    preparation,
+    createWatchPreparationCanceledError(),
+  );
+
+  return { canceled: true, ok: true };
 });
 
 ipcMain.handle(
@@ -2020,7 +3635,10 @@ ipcMain.handle(
 
     const session = watchSessions.get(sessionId);
 
-    if (!session) {
+    if (
+      !session ||
+      !getWatchLeaseIdForWebContents(session, event.sender)
+    ) {
       return { error: "Watch session was not found" };
     }
 
@@ -2061,13 +3679,35 @@ ipcMain.handle("cancel-watch-subtitle-prefetch", (event, sessionId) => {
 
   const session = watchSessions.get(sessionId);
 
-  if (!session) {
+  if (
+    !session ||
+    !getWatchLeaseIdForWebContents(session, event.sender)
+  ) {
     return { error: "Watch session was not found" };
   }
 
   cancelBackgroundSubtitleProcesses(session);
 
   return { ok: true };
+});
+
+ipcMain.handle("cancel-watch-subtitle-work", (event, sessionId) => {
+  if (typeof sessionId !== "string") {
+    return { error: "Invalid watch session ID" };
+  }
+
+  const session = watchSessions.get(sessionId);
+
+  if (
+    !session ||
+    !getWatchLeaseIdForWebContents(session, event.sender)
+  ) {
+    return { error: "Watch session was not found" };
+  }
+
+  cancelAllSubtitleSegmentProcesses(session);
+
+  return { canceled: true, ok: true };
 });
 
 ipcMain.handle("save-watch-file", async (event, sessionId) => {
@@ -2077,7 +3717,10 @@ ipcMain.handle("save-watch-file", async (event, sessionId) => {
 
   const session = watchSessions.get(sessionId);
 
-  if (!session || session.webContents.id !== event.sender.id) {
+  if (
+    !session ||
+    !getWatchLeaseIdForWebContents(session, event.sender)
+  ) {
     return { error: "Watch session was not found" };
   }
 
@@ -2144,17 +3787,29 @@ ipcMain.handle("save-watch-file", async (event, sessionId) => {
   }
 });
 
-ipcMain.handle("stop-watch-session", async (event, sessionId) => {
+ipcMain.handle(
+  "stop-watch-session",
+  async (event, sessionId, leaseId, options = {}) => {
   if (typeof sessionId !== "string") {
     return { error: "Invalid watch session ID" };
   }
 
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    return { error: "Invalid watch stop options" };
+  }
+
   try {
-    return await releaseWatchSession(sessionId);
+    return await releaseWatchSession(
+      sessionId,
+      leaseId,
+      event.sender,
+      options,
+    );
   } catch (error) {
     return { error: error.message };
   }
-});
+  },
+);
 
 ipcMain.handle("cleanup-watch-sessions", async () => {
   try {
@@ -2173,7 +3828,11 @@ ipcMain.handle("extract-embedded-subtitles", async (event, sessionId) => {
 
   const session = watchSessions.get(sessionId);
 
-  if (!session) {
+  const leaseId = session
+    ? getWatchLeaseIdForWebContents(session, event.sender)
+    : null;
+
+  if (!session || !leaseId) {
     return { error: "Watch session was not found" };
   }
 
@@ -2184,7 +3843,7 @@ ipcMain.handle("extract-embedded-subtitles", async (event, sessionId) => {
   try {
     await extractEmbeddedSubtitles(session);
 
-    return getWatchSessionResponse(session);
+    return getWatchSessionResponse(session, leaseId);
   } catch (error) {
     session.embeddedSubtitleStatus = "error";
 
@@ -2226,24 +3885,35 @@ ipcMain.handle("inspect-watch-torrent", async (event, magnet) => {
   }
 
   const inspectionPromise = (async () => {
-    const existingTorrent = await torrentClient.get(magnet);
+    const startingDownload =
+      activeDownloadJob?.infoHash === infoHash
+        ? activeDownloadJob.startPromise
+        : null;
 
-    if (existingTorrent) {
-      await waitForTorrentMetadata(existingTorrent);
-      return cacheTorrentMetadata(existingTorrent);
+    if (startingDownload) {
+      await Promise.allSettled([startingDownload]);
     }
 
-    const torrent = torrentClient.add(magnet, {
-      announce: ADDITIONAL_TRACKERS,
-      deselect: true,
+    return runWithWatchInfoHashLock(infoHash, async () => {
+      const existingTorrent = await torrentClient.get(magnet);
+
+      if (existingTorrent) {
+        await waitForTorrentMetadata(existingTorrent);
+        return cacheTorrentMetadata(existingTorrent);
+      }
+
+      const torrent = torrentClient.add(magnet, {
+        announce: ADDITIONAL_TRACKERS,
+        deselect: true,
+      });
+
+      try {
+        await waitForTorrentMetadata(torrent);
+        return cacheTorrentMetadata(torrent);
+      } finally {
+        await destroyTorrent(torrent, false);
+      }
     });
-
-    try {
-      await waitForTorrentMetadata(torrent);
-      return cacheTorrentMetadata(torrent);
-    } finally {
-      await destroyTorrent(torrent, false);
-    }
   })();
 
   torrentInspectionPromises.set(infoHash, inspectionPromise);
@@ -2271,17 +3941,142 @@ ipcMain.handle("choose-download-folder", async () => {
   }
 });
 
-ipcMain.handle("get-release-live-stats", async (event, releases) => {
+async function searchNyaaRss(query, forceRefresh = false) {
+  const requestUrl = new URL("https://nyaa.si/");
+  requestUrl.search = new URLSearchParams({
+    c: "1_2",
+    f: "0",
+    page: "rss",
+    q: query,
+  }).toString();
+  const cacheKey = requestUrl.toString();
+  const cachedResult = nyaaSearchCache.get(cacheKey);
+
+  if (!forceRefresh && cachedResult?.expiresAt > Date.now()) {
+    return cachedResult.value;
+  }
+
+  if (!forceRefresh && nyaaSearchPromises.has(cacheKey)) {
+    return nyaaSearchPromises.get(cacheKey);
+  }
+
+  const requestPromise = (async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      NYAA_SEARCH_TIMEOUT_MILLISECONDS,
+    );
+
+    try {
+      const response = await fetch(requestUrl, {
+        headers: {
+          Accept: "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8",
+          "User-Agent": "Nyaanime desktop app",
+        },
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        throw new Error(`Nyaa RSS request failed: ${response.status}`);
+      }
+
+      const xml = await response.text();
+
+      if (xml.length > 5 * 1024 * 1024) {
+        throw new Error("Nyaa RSS response was unexpectedly large");
+      }
+
+      const releases = parseNyaaRss(xml);
+      nyaaSearchCache.set(cacheKey, {
+        expiresAt: Date.now() + NYAA_SEARCH_CACHE_MILLISECONDS,
+        value: releases,
+      });
+
+      return releases;
+    } finally {
+      clearTimeout(timeout);
+    }
+  })();
+
+  nyaaSearchPromises.set(cacheKey, requestPromise);
+
+  try {
+    return await requestPromise;
+  } finally {
+    if (nyaaSearchPromises.get(cacheKey) === requestPromise) {
+      nyaaSearchPromises.delete(cacheKey);
+    }
+  }
+}
+
+ipcMain.handle("search-nyaa-releases", async (event, queries, options = {}) => {
+  if (!Array.isArray(queries)) {
+    return [];
+  }
+
+  const safeQueries = [
+    ...new Set(
+      queries
+        .filter((query) => typeof query === "string")
+        .map((query) => query.trim())
+        .filter((query) => query.length > 0 && query.length <= 200),
+    ),
+  ].slice(0, 3);
+
+  if (safeQueries.length === 0) {
+    return [];
+  }
+
+  const forceRefresh =
+    options &&
+    typeof options === "object" &&
+    !Array.isArray(options) &&
+    Boolean(options.forceRefresh);
+  const results = await Promise.allSettled(
+    safeQueries.map((query) => searchNyaaRss(query, forceRefresh)),
+  );
+  const uniqueReleases = new Map();
+
+  for (const result of results) {
+    if (result.status !== "fulfilled") {
+      console.warn("Nyaa RSS fallback failed:", result.reason);
+      continue;
+    }
+
+    for (const release of result.value) {
+      const existingRelease = uniqueReleases.get(release.info_hash);
+
+      if (
+        !existingRelease ||
+        (release.seeders ?? 0) > (existingRelease.seeders ?? 0)
+      ) {
+        uniqueReleases.set(release.info_hash, release);
+      }
+    }
+  }
+
+  return [...uniqueReleases.values()];
+});
+
+ipcMain.handle("get-release-live-stats", async (event, releases, options = {}) => {
   if (!Array.isArray(releases)) {
     return [];
   }
 
   await loadTrackerClient();
 
-  return Promise.all(releases.map((release) => getLiveReleaseStats(release)));
+  const forceRefresh =
+    options &&
+    typeof options === "object" &&
+    !Array.isArray(options) &&
+    Boolean(options.forceRefresh);
+
+  return Promise.all(
+    releases.map((release) => getLiveReleaseStats(release, forceRefresh)),
+  );
 });
 
-async function fetchTorrentFile(torrentUrl) {
+async function fetchTorrentFile(torrentUrl, externalSignal = null) {
   if (
     typeof torrentUrl !== "string" ||
     !/^https?:\/\//i.test(torrentUrl)
@@ -2290,12 +4085,21 @@ async function fetchTorrentFile(torrentUrl) {
   }
 
   const controller = new AbortController();
+  const handleExternalAbort = () => controller.abort();
   const timeout = setTimeout(
     () => controller.abort(),
     TORRENT_FILE_FETCH_TIMEOUT_MILLISECONDS,
   );
 
+  externalSignal?.addEventListener("abort", handleExternalAbort, {
+    once: true,
+  });
+
   try {
+    if (externalSignal?.aborted) {
+      controller.abort();
+    }
+
     const response = await fetch(torrentUrl, { signal: controller.signal });
 
     if (!response.ok) {
@@ -2311,6 +4115,7 @@ async function fetchTorrentFile(torrentUrl) {
     return torrentFile;
   } finally {
     clearTimeout(timeout);
+    externalSignal?.removeEventListener("abort", handleExternalAbort);
   }
 }
 
@@ -2328,13 +4133,22 @@ function addTorrentForDownload(job, torrentSource, options, timeoutMilliseconds)
       settled = true;
       clearTimeout(timeout);
       job.cancelStart = null;
-      destroyTorrent(addedTorrent, false).finally(() => {
-        if (job.torrent === addedTorrent) {
-          job.torrent = null;
-        }
+      addedTorrent?.removeListener("error", rejectStart);
+      releaseDownloadTorrentRole(
+        addedTorrent,
+        null,
+        job.storagePolicy,
+      )
+        .catch((cleanupError) => {
+          console.error("Could not clean up failed download start:", cleanupError);
+        })
+        .finally(() => {
+          if (job.torrent === addedTorrent) {
+            job.torrent = null;
+          }
 
-        reject(error);
-      });
+          reject(error);
+        });
     };
 
     addedTorrent = torrentClient.add(torrentSource, options, (readyTorrent) => {
@@ -2350,6 +4164,7 @@ function addTorrentForDownload(job, torrentSource, options, timeoutMilliseconds)
       settled = true;
       clearTimeout(timeout);
       job.cancelStart = null;
+      addedTorrent.removeListener("error", rejectStart);
       job.torrent = readyTorrent;
       resolve(readyTorrent);
     });
@@ -2362,7 +4177,9 @@ function addTorrentForDownload(job, torrentSource, options, timeoutMilliseconds)
       }, timeoutMilliseconds);
     }
 
-    addedTorrent.once("error", rejectStart);
+    if (!settled) {
+      addedTorrent.once("error", rejectStart);
+    }
   });
 }
 
@@ -2426,9 +4243,60 @@ async function startQueuedDownload(job) {
     return { error: "Download canceled", ok: false };
   }
 
-  const activeWatchSession = Array.from(watchSessions.values()).find(
+  const pendingWatchPreparation = watchInfoHashLocks.get(infoHash);
+
+  if (pendingWatchPreparation) {
+    sendStartStatus("Waiting for the matching preview to finish preparing...");
+    job.waitingForWatchPreparation = true;
+    let handleAbort = null;
+    const abortWhileWaiting = new Promise((resolve) => {
+      handleAbort = () => resolve(true);
+
+      if (job.abortController.signal.aborted) {
+        handleAbort();
+        return;
+      }
+
+      job.abortController.signal.addEventListener("abort", handleAbort, {
+        once: true,
+      });
+    });
+    let canceledWhileWaiting = false;
+
+    try {
+      canceledWhileWaiting = await Promise.race([
+        pendingWatchPreparation.then(() => false),
+        abortWhileWaiting,
+      ]);
+    } finally {
+      job.abortController.signal.removeEventListener("abort", handleAbort);
+      job.waitingForWatchPreparation = false;
+    }
+
+    if (canceledWhileWaiting) {
+      return { error: "Download canceled", ok: false };
+    }
+  }
+
+  const pendingWatchSessionCleanups = Array.from(
+    watchSessionCleanupPromises.values(),
+  )
+    .filter((cleanup) => cleanup.infoHash === infoHash)
+    .map((cleanup) => cleanup.promise);
+
+  if (pendingWatchSessionCleanups.length > 0) {
+    sendStartStatus("Waiting for the matching preview to close...");
+    await Promise.allSettled(pendingWatchSessionCleanups);
+  }
+
+  if (job.cancelRequested) {
+    return { error: "Download canceled", ok: false };
+  }
+
+  const activeWatchSessions = Array.from(watchSessions.values()).filter(
     (session) => session.torrent?.infoHash === infoHash,
   );
+  const activeWatchSession = activeWatchSessions[0] ?? null;
   const canPromoteWatchSession = Boolean(
     activeWatchSession?.ownsTorrent &&
       !activeWatchSession.torrent?.destroyed &&
@@ -2438,18 +4306,36 @@ async function startQueuedDownload(job) {
   try {
     if (canPromoteWatchSession) {
       sendStartStatus("Keeping the preview connection alive for download...");
-      await promoteWatchSessionToDownload(activeWatchSession, event.sender);
-
+      const resource = activeWatchSession.resource;
       const torrent = activeWatchSession.torrent;
-      job.tempFolderPath = activeWatchSession.tempFolderPath;
+      const storagePolicy = {
+        destroyStoreOnFinalRelease: resource.destroyStoreOnFinalRelease,
+        ownsTempFolder: resource.ownsTempFolder,
+        storeKind: resource.storeKind,
+        tempFolderPath: resource.tempFolderPath,
+      };
+      const copyOnComplete =
+        storagePolicy.storeKind === "user" &&
+        path.resolve(torrent.path) === path.resolve(folderPath)
+          ? null
+          : { folderPath };
+
+      job.storagePolicy = storagePolicy;
+      await promoteWatchSessionToDownload(
+        activeWatchSession,
+        event.sender,
+        storagePolicy,
+      );
+
       job.torrent = torrent;
+      job.resource = getWatchTorrentResourceForTorrent(torrent);
+      job.downloadRoleClaimed = true;
 
       sendStartStatus("Checking the preview torrent file list...");
       await waitForTorrentReady(torrent);
 
       if (job.cancelRequested) {
-        await destroyTorrent(torrent, true);
-        await removeTempFolder(activeWatchSession.tempFolderPath);
+        await releaseDownloadTorrentRole(torrent, null, storagePolicy);
         return { error: "Download canceled", ok: false };
       }
 
@@ -2457,14 +4343,12 @@ async function startQueuedDownload(job) {
         requestedFileIndex === null ? null : torrent.files[requestedFileIndex];
 
       if (requestedFileIndex !== null && !selectedFile) {
-        await destroyTorrent(torrent, true);
-        await removeTempFolder(activeWatchSession.tempFolderPath);
+        await releaseDownloadTorrentRole(torrent, null, storagePolicy);
         return failStart("Selected download file was not found");
       }
 
       if (selectedFile && !isVideoFileName(selectedFile.name)) {
-        await destroyTorrent(torrent, true);
-        await removeTempFolder(activeWatchSession.tempFolderPath);
+        await releaseDownloadTorrentRole(torrent, selectedFile, storagePolicy);
         return failStart("Selected file is not a supported video");
       }
 
@@ -2477,12 +4361,12 @@ async function startQueuedDownload(job) {
       console.log(`Promoted watch session to download: ${selectedFile?.name || torrent.name}`);
       console.log(`Saving to: ${folderPath}`);
       startDownloadProgressLogs(torrent, event.sender, selectedFile, {
-        copyOnComplete: { folderPath },
+        copyOnComplete,
         destinationFolderPath: folderPath,
         magnetUri: magnet,
         message: "Downloading with the preview peer connection.",
         queueOrder: job.queueOrder,
-        tempFolderPath: activeWatchSession.tempFolderPath,
+        storagePolicy,
       });
 
       return {
@@ -2494,9 +4378,13 @@ async function startQueuedDownload(job) {
       };
     }
 
-    if (activeWatchSession) {
+    if (activeWatchSessions.length > 0) {
       sendStartStatus("Stopping the preview stream before download...");
-      await cleanupWatchSession(activeWatchSession.sessionId);
+      await Promise.all(
+        activeWatchSessions.map((session) =>
+          cleanupWatchSession(session.sessionId),
+        ),
+      );
     }
 
     const pendingCleanup = watchCleanupPromises.get(infoHash);
@@ -2510,6 +4398,19 @@ async function startQueuedDownload(job) {
       return { error: "Download canceled", ok: false };
     }
   } catch (error) {
+    if (job.downloadRoleClaimed && job.torrent) {
+      await releaseDownloadTorrentRole(
+        job.torrent,
+        null,
+        job.storagePolicy,
+      ).catch((cleanupError) => {
+        console.error(
+          "Could not release failed preview download:",
+          cleanupError,
+        );
+      });
+    }
+
     return failStart(
       `Could not finish the previous watch session: ${error.message}`,
     );
@@ -2520,6 +4421,7 @@ async function startQueuedDownload(job) {
 
   if (existingTorrent && downloadInfoHashes.has(infoHash)) {
     job.torrent = existingTorrent;
+    job.storagePolicy = getDownloadStoragePolicyForTorrent(existingTorrent);
     const activeFileIndex = downloadFileIndexes.get(infoHash) ?? null;
 
     if (activeFileIndex !== requestedFileIndex) {
@@ -2541,6 +4443,7 @@ async function startQueuedDownload(job) {
       destinationFolderPath: folderPath,
       magnetUri: magnet,
       queueOrder: job.queueOrder,
+      storagePolicy: job.storagePolicy,
     });
 
     return {
@@ -2581,7 +4484,10 @@ async function startQueuedDownload(job) {
       sendStartStatus("Fetching the torrent file for a faster start...");
 
       try {
-        const torrentFile = await fetchTorrentFile(torrentUrl);
+        const torrentFile = await fetchTorrentFile(
+          torrentUrl,
+          job.abortController.signal,
+        );
         metadataSources.push({
           label: "release torrent file",
           source: torrentFile,
@@ -2637,8 +4543,12 @@ async function startQueuedDownload(job) {
       );
     }
 
+    job.torrent = torrent;
+    job.downloadRoleClaimed = true;
+    claimDownloadTorrentRole(torrent, job.storagePolicy);
+
     if (job.cancelRequested) {
-      await destroyTorrent(torrent, false);
+      await releaseDownloadTorrentRole(torrent, null, job.storagePolicy);
       return { error: "Download canceled", ok: false };
     }
 
@@ -2648,12 +4558,12 @@ async function startQueuedDownload(job) {
       requestedFileIndex === null ? null : torrent.files[requestedFileIndex];
 
     if (requestedFileIndex !== null && !selectedFile) {
-      await destroyTorrent(torrent, false);
+      await releaseDownloadTorrentRole(torrent, null, job.storagePolicy);
       return failStart("Selected download file was not found");
     }
 
     if (selectedFile && !isVideoFileName(selectedFile.name)) {
-      await destroyTorrent(torrent, false);
+      await releaseDownloadTorrentRole(torrent, selectedFile, job.storagePolicy);
       return failStart("Selected file is not a supported video");
     }
 
@@ -2668,6 +4578,7 @@ async function startQueuedDownload(job) {
       destinationFolderPath: folderPath,
       magnetUri: magnet,
       queueOrder: job.queueOrder,
+      storagePolicy: job.storagePolicy,
     });
 
     return {
@@ -2677,6 +4588,17 @@ async function startQueuedDownload(job) {
       ok: true,
     };
   } catch (error) {
+    if (job.downloadRoleClaimed && job.torrent) {
+      clearDownloadTracking(job.torrent.infoHash);
+      await releaseDownloadTorrentRole(
+        job.torrent,
+        null,
+        job.storagePolicy,
+      ).catch((cleanupError) => {
+        console.error("Could not clean up failed download:", cleanupError);
+      });
+    }
+
     return failStart(error.message);
   }
 }
@@ -2758,15 +4680,21 @@ ipcMain.handle(
 
   nextDownloadQueueOrder += 1;
   const job = {
+    abortController: new AbortController(),
     cancelRequested: false,
+    downloadRoleClaimed: false,
     fileIndex: requestedFileIndex,
     folderPath,
     infoHash,
     magnet,
     name: getMagnetDisplayName(magnet),
     queueOrder: nextDownloadQueueOrder,
+    resource: null,
+    startPromise: null,
+    storagePolicy: createUserDownloadStoragePolicy(),
     torrent: null,
     torrentUrl,
+    waitingForWatchPreparation: false,
     webContents: event.sender,
   };
 
@@ -2797,13 +4725,23 @@ ipcMain.handle("pause-download", (event, infoHash) => {
   try {
     monitor.webContents = event.sender;
     monitor.status = "paused";
-    monitor.torrent.pause();
     deselectDownloadContent(monitor.torrent, monitor.selectedFile);
+    const resource = getWatchTorrentResourceForTorrent(monitor.torrent);
+    const retainedForPlayback = watchResourceHasPlaybackUsers(resource);
+
+    if (retainedForPlayback) {
+      monitor.torrent.resume();
+    } else {
+      monitor.torrent.pause();
+    }
+
     monitor.reportProgress("paused", {
-      message: "Download paused.",
+      message: retainedForPlayback
+        ? "Download paused. Playback remains active."
+        : "Download paused.",
     });
 
-    return { ok: true, status: "paused" };
+    return { ok: true, retainedForPlayback, status: "paused" };
   } catch (error) {
     return { error: error.message, ok: false };
   }
@@ -2839,6 +4777,8 @@ ipcMain.handle("cancel-download", async (event, infoHash) => {
 
   if (queuedIndex >= 0) {
     const [job] = queuedDownloads.splice(queuedIndex, 1);
+    job.abortController.abort();
+    job.cancelRequested = true;
     job.webContents = event.sender;
     sendQueuedDownloadProgress(job, {
       eta: "Canceled",
@@ -2855,6 +4795,7 @@ ipcMain.handle("cancel-download", async (event, infoHash) => {
 
   if (!monitor && activeDownloadJob?.infoHash === normalizedInfoHash) {
     activeDownloadJob.cancelRequested = true;
+    activeDownloadJob.abortController.abort();
     activeDownloadJob.webContents = event.sender;
     sendQueuedDownloadProgress(activeDownloadJob, {
       eta: "Canceled",
@@ -2865,9 +4806,10 @@ ipcMain.handle("cancel-download", async (event, infoHash) => {
     if (activeDownloadJob.cancelStart) {
       activeDownloadJob.cancelStart();
     } else if (activeDownloadJob.torrent) {
-      destroyTorrent(
+      await releaseDownloadTorrentRole(
         activeDownloadJob.torrent,
-        Boolean(activeDownloadJob.tempFolderPath),
+        null,
+        activeDownloadJob.storagePolicy,
       ).catch((error) => {
         console.error("Could not stop starting download:", error);
       });
@@ -2882,14 +4824,10 @@ ipcMain.handle("cancel-download", async (event, infoHash) => {
 
   try {
     monitor.webContents = event.sender;
-    monitor.settled = true;
-    monitor.reportProgress("canceled", {
+    await finalizeDownloadMonitor(monitor, {
       message: "Download canceled.",
+      status: "canceled",
     });
-    clearDownloadTracking(monitor.torrent.infoHash);
-    await destroyTorrent(monitor.torrent, Boolean(monitor.copyOnComplete));
-    await removeTempFolder(monitor.tempFolderPath);
-    finishActiveDownloadJob(monitor.torrent.infoHash);
 
     return { ok: true, status: "canceled" };
   } catch (error) {
@@ -2947,10 +4885,8 @@ app.on("before-quit", async (event) => {
   event.preventDefault();
 
   try {
-    await Promise.allSettled([
-      cleanupAllDownloads(),
-      cleanupAllWatchSessions(),
-    ]);
+    await cleanupAllWatchSessions();
+    await cleanupAllDownloads();
   } catch (error) {
     console.error("Could not clean up temporary sessions:", error);
   } finally {

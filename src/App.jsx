@@ -21,6 +21,7 @@ import AnimeCard from "./AnimeCard.jsx";
 import AnimeDetails from "./AnimeDetails.jsx";
 import TorrentDetails from "./TorrentDetails.jsx";
 import WatchPage from "./WatchPage.jsx";
+import sonicRunning from "./assets/sonic-running.gif";
 
 const ANIME_PER_PAGE = 12;
 function AppTopBar({
@@ -354,6 +355,7 @@ function App() {
   }
 
   function handleGoHome() {
+    handleClearSearch();
     setSelectedAnime(null);
     setSelectedRelease(null);
     setSelectedEpisode(null);
@@ -586,6 +588,12 @@ function App() {
 
     return (
       <main className="home-page">
+        {activeSearch.toLocaleLowerCase("en").startsWith("sonic") && (
+          <div className="sonic-search-runner" aria-hidden="true">
+            <img src={sonicRunning} alt="" />
+          </div>
+        )}
+
         <header className="app-header home-search-header">
           <form className="anime-search" role="search" onSubmit={handleSearch}>
             <label className="sr-only" htmlFor="anime-search-input">

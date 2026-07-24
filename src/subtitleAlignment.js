@@ -15,6 +15,88 @@ export function getSubtitleSegmentStart(timeSeconds, segmentDuration) {
   return Math.floor(time / duration) * duration;
 }
 
+export function getSubtitleSelectionAfterScan({
+  currentId = "",
+  preferredId = "",
+  selectionTouched = false,
+  subtitles = [],
+}) {
+  const normalizedCurrentId =
+    typeof currentId === "string" ? currentId : "";
+  const currentSelectionStillExists = Boolean(
+    normalizedCurrentId &&
+      subtitles.some(
+        (subtitle) =>
+          subtitle?.supported && subtitle.id === normalizedCurrentId,
+      ),
+  );
+
+  if (
+    currentSelectionStillExists ||
+    (selectionTouched && normalizedCurrentId === "")
+  ) {
+    return normalizedCurrentId;
+  }
+
+  return typeof preferredId === "string" ? preferredId : "";
+}
+
+export function getSubtitlePrefetchSegmentStarts({
+  bufferedEnd,
+  currentTime,
+  mediaDuration,
+  segmentDuration,
+  segmentCount = 3,
+}) {
+  const bufferEnd = Number(bufferedEnd);
+  const duration = Number(segmentDuration);
+  const time = Number(currentTime);
+  const count = Math.max(0, Math.floor(Number(segmentCount)));
+  const totalDuration = Number(mediaDuration);
+  const hasKnownDuration =
+    Number.isFinite(totalDuration) && totalDuration > 0;
+
+  if (
+    !Number.isFinite(bufferEnd) ||
+    !Number.isFinite(duration) ||
+    duration <= 0 ||
+    !Number.isFinite(time) ||
+    time < 0 ||
+    !Number.isFinite(count) ||
+    count <= 0
+  ) {
+    return [];
+  }
+
+  const currentSegmentStart = getSubtitleSegmentStart(time, duration);
+  const segmentStarts = [];
+
+  for (let offset = 0; offset < count; offset += 1) {
+    const segmentStart = currentSegmentStart + offset * duration;
+
+    if (hasKnownDuration && segmentStart >= totalDuration) {
+      break;
+    }
+
+    const segmentEnd = hasKnownDuration
+      ? Math.min(totalDuration, segmentStart + duration)
+      : segmentStart + duration;
+
+    if (segmentEnd <= bufferEnd) {
+      segmentStarts.push(segmentStart);
+    }
+  }
+
+  return segmentStarts;
+}
+
+export function shouldResumeAfterSubtitleAlignment({
+  completionStatus,
+  viewerIntendsPlayback,
+}) {
+  return completionStatus === "current" && Boolean(viewerIntendsPlayback);
+}
+
 // A subtitle extraction can finish after the viewer has already sought again.
 // This coordinator makes ownership explicit: only the newest alignment may
 // unlock playback or clear the blocking state.

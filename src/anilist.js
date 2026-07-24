@@ -5,7 +5,9 @@ const MEDIA_FIELDS = `
   title {
     english
     romaji
+    native
   }
+  synonyms
   coverImage {
     large
   }
@@ -72,6 +74,33 @@ const DAILY_SCHEDULE_QUERY = `
         airingAt
         media {
           ${MEDIA_FIELDS}
+        }
+      }
+    }
+  }
+`;
+
+const ANIME_FALLBACK_QUERY = `
+  query ($id: Int!) {
+    Media(id: $id, type: ANIME) {
+      id
+      title {
+        english
+        romaji
+        native
+      }
+      synonyms
+      episodes
+      duration
+      status
+      nextAiringEpisode {
+        episode
+        airingAt
+      }
+      airingSchedule(page: 1, perPage: 50, sort: EPISODE) {
+        nodes {
+          episode
+          airingAt
         }
       }
     }
@@ -179,4 +208,17 @@ async function getDailyAiringSchedule(start, end) {
     }));
 }
 
-export { getDailyAiringSchedule, getRecentlyAiredAnime, searchAnime };
+async function getAnimeFallbackMetadata(anilistId) {
+  const data = await requestAniList(ANIME_FALLBACK_QUERY, {
+    id: Number(anilistId),
+  });
+
+  return data.Media;
+}
+
+export {
+  getAnimeFallbackMetadata,
+  getDailyAiringSchedule,
+  getRecentlyAiredAnime,
+  searchAnime,
+};

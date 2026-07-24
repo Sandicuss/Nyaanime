@@ -125,6 +125,14 @@ function ReleaseCard({
         <strong>{release.title}</strong>
         <span className="release-badges">
           {release.isBatchRelease && <b className="batch-badge">Batch</b>}
+          {release.fallbackMatch && (
+            <b
+              className="fallback-badge"
+              title={`Verified by ${release.fallbackSource ?? "title fallback"}`}
+            >
+              Fallback match
+            </b>
+          )}
           {selectionMode && selected && <b className="selected-badge">Selected</b>}
           {release.quality && <b>{release.quality}</b>}
         </span>
@@ -173,6 +181,9 @@ function EpisodeReleases({
   const [liveStatsByReleaseKey, setLiveStatsByReleaseKey] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [refreshGeneration, setRefreshGeneration] = useState(0);
+  const completedRefreshGenerationRef = useRef(0);
+  const completedLiveStatsRefreshGenerationRef = useRef(0);
   const selectedReleaseKeyRef = useRef(selectedReleaseKey);
 
   useEffect(() => {
@@ -181,6 +192,8 @@ function EpisodeReleases({
 
   useEffect(() => {
     const controller = new AbortController();
+    const forceRefresh =
+      refreshGeneration > completedRefreshGenerationRef.current;
 
     async function loadReleases() {
       try {
@@ -188,7 +201,7 @@ function EpisodeReleases({
         setError(null);
         setBatchError(null);
         setBatchReleases([]);
-        setBatchStatus("idle");
+        setBatchStatus(forceRefresh ? "loading" : "idle");
         setLiveStatsByReleaseKey({});
 
         const results = await getEpisodeReleases({
@@ -198,6 +211,7 @@ function EpisodeReleases({
           anidbEpisodeId: episode.anidbEid,
           episodeNumber: episode.episodeNumber ?? episode.episode,
           episodeTitles: [episode.title?.en, episode.nameTvdb].filter(Boolean),
+          forceRefresh,
           quality: "all",
           seasonNumber: episode.seasonNumber,
           signal: controller.signal,
@@ -213,13 +227,19 @@ function EpisodeReleases({
           onChooseRelease(results[0], episode);
         }
 
-        if (results.length === 0) {
+        if (forceRefresh || results.length === 0) {
+          if (!anidbAnimeId) {
+            setBatchStatus("loaded");
+            return;
+          }
+
           setBatchStatus("loading");
 
           try {
             const batches = await getBatchReleases({
               anidbAnimeId,
               animeTitle,
+              forceRefresh,
               signal: controller.signal,
             });
 
@@ -238,6 +258,7 @@ function EpisodeReleases({
         }
       } finally {
         if (!controller.signal.aborted) {
+          completedRefreshGenerationRef.current = refreshGeneration;
           setLoading(false);
         }
       }
@@ -254,6 +275,7 @@ function EpisodeReleases({
     animeTitles,
     episode,
     onChooseRelease,
+    refreshGeneration,
     selectionMode,
   ]);
 
@@ -261,6 +283,8 @@ function EpisodeReleases({
     let canceled = false;
     let retryTimer = null;
     const releasesToCheck = [...releases, ...batchReleases];
+    const forceRefresh =
+      refreshGeneration > completedLiveStatsRefreshGenerationRef.current;
 
     async function loadLiveStats(targetReleases = releasesToCheck, attempt = 0) {
       if (targetReleases.length === 0) {
@@ -280,11 +304,17 @@ function EpisodeReleases({
 
           return nextStats;
         });
+        completedLiveStatsRefreshGenerationRef.current = refreshGeneration;
         return;
       }
 
       try {
-        const results = await window.myAPI.getReleaseLiveStats(targetReleases);
+        const results = await window.myAPI.getReleaseLiveStats(
+          targetReleases,
+          {
+            forceRefresh: forceRefresh && attempt === 0,
+          },
+        );
 
         if (canceled) {
           return;
@@ -302,6 +332,10 @@ function EpisodeReleases({
 
           return nextStats;
         });
+
+        if (attempt === 0) {
+          completedLiveStatsRefreshGenerationRef.current = refreshGeneration;
+        }
 
         const failedReleaseKeys = new Set(
           results.filter((result) => !result.ok).map((result) => result.key),
@@ -349,9 +383,18 @@ function EpisodeReleases({
       canceled = true;
       clearTimeout(retryTimer);
     };
-  }, [batchReleases, releases]);
+  }, [batchReleases, refreshGeneration, releases]);
+
+  function handleRefreshTorrents() {
+    setRefreshGeneration((currentGeneration) => currentGeneration + 1);
+  }
 
   async function handleLoadBatchReleases() {
+    if (!anidbAnimeId) {
+      setBatchStatus("loaded");
+      return;
+    }
+
     const controller = new AbortController();
 
     try {
@@ -373,13 +416,33 @@ function EpisodeReleases({
     }
   }
 
+  const refreshControl = (
+    <div className="episode-release-actions">
+      <button
+        type="button"
+        className="secondary-button"
+        disabled={loading}
+        onClick={handleRefreshTorrents}
+      >
+        {loading
+          ? refreshGeneration > 0
+            ? "Refreshing..."
+            : "Loading..."
+          : "Refresh torrents"}
+      </button>
+    </div>
+  );
+
   if (loading) {
     return (
       <section className="episode-releases">
+        {refreshControl}
         <div className="status-block compact-status">
           <span className="spinner" aria-hidden="true" />
           <p>
-            {batchStatus === "loading"
+            {refreshGeneration > 0
+              ? "Refreshing episode and batch torrents..."
+              : batchStatus === "loading"
               ? "No single release found. Checking batch torrents..."
               : "Finding releases..."}
           </p>
@@ -391,6 +454,7 @@ function EpisodeReleases({
   if (error) {
     return (
       <section className="episode-releases">
+        {refreshControl}
         <p>Could not load releases: {error}</p>
       </section>
     );
@@ -398,9 +462,19 @@ function EpisodeReleases({
 
   const sortedReleases = sortReleases(releases, liveStatsByReleaseKey);
   const sortedBatches = sortReleases(batchReleases, liveStatsByReleaseKey);
+  const fallbackSource = sortedReleases.find(
+    (release) => release.fallbackMatch,
+  )?.fallbackSource;
 
   return (
     <section className="episode-releases">
+      {refreshControl}
+      {fallbackSource && (
+        <p className="release-fallback-notice">
+          Mapping lookup found no usable release. Showing exact title and
+          episode matches from {fallbackSource}.
+        </p>
+      )}
       {sortedReleases.length > 0 && (
         <>
           <div className="release-heading">

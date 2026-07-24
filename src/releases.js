@@ -141,7 +141,11 @@ function filterBatchReleases(releases) {
     .slice(0, 8);
 }
 
-function filterEpisodeReleases(releases, expectedEpisode) {
+function filterEpisodeReleases(
+  releases,
+  expectedEpisode,
+  { fallbackSource = null, strictTitleMatch = false } = {},
+) {
   const matchingReleases = releases.flatMap((release) => {
     const title = release.title || "";
     const episodeTitleMatch = classifyReleaseEpisodeTitle(
@@ -163,10 +167,23 @@ function filterEpisodeReleases(releases, expectedEpisode) {
       return [];
     }
 
+    if (
+      strictTitleMatch &&
+      (seriesTitleMatch.status !== "exact" ||
+        seriesTitleMatch.episodeStatus !== "exact" ||
+        !release.magnet_uri)
+    ) {
+      return [];
+    }
+
     return [
       {
         ...release,
         episodeTitleMatch: episodeTitleMatch.status,
+        fallbackMatch: strictTitleMatch,
+        fallbackSource:
+          release.fallbackSource ??
+          (strictTitleMatch ? fallbackSource : undefined),
         releaseMatchPriority: getReleaseTitleMatchPriority(
           episodeTitleMatch.status,
           seriesTitleMatch.status,
@@ -234,11 +251,11 @@ function filterEpisodeReleases(releases, expectedEpisode) {
 
 const TOSHO_BASE_URL = "https://feed.animetosho.xyz";
 
-async function requestProviderReleases(params, signal) {
+async function requestProviderReleases(params, signal, forceRefresh = false) {
   const requestUrl = `${TOSHO_BASE_URL}/json/v1/releases?${params.toString()}`;
   const cachedResult = providerReleaseCache.get(requestUrl);
 
-  if (cachedResult?.expiresAt > Date.now()) {
+  if (!forceRefresh && cachedResult?.expiresAt > Date.now()) {
     return cachedResult.value;
   }
 
@@ -252,13 +269,14 @@ async function requestProviderReleases(params, signal) {
   }
 
   const payload = await response.json();
+  const responseData = Array.isArray(payload) ? payload : payload.data;
 
-  if (!Array.isArray(payload.data)) {
+  if (!Array.isArray(responseData)) {
     throw new Error("Unexpected response from release provider.");
   }
 
   const result = {
-    releases: payload.data.map(normalizeRelease),
+    releases: responseData.map(normalizeRelease),
     url: response.url,
   };
 
@@ -270,6 +288,134 @@ async function requestProviderReleases(params, signal) {
   return result;
 }
 
+function getSearchAliases(animeTitles) {
+  const seenAliases = new Set();
+
+  return animeTitles
+    .filter(
+      (title) =>
+        typeof title === "string" &&
+        title.trim().length > 0 &&
+        title.trim().length <= 200,
+    )
+    .flatMap((title) => {
+      const normalizedTitle = title.trim().toLocaleLowerCase("en");
+
+      if (seenAliases.has(normalizedTitle)) {
+        return [];
+      }
+
+      seenAliases.add(normalizedTitle);
+      return [title.trim()];
+    })
+    .slice(0, 3);
+}
+
+function deduplicateReleases(releases) {
+  const uniqueReleases = new Map();
+
+  for (const release of releases) {
+    const identity =
+      getReleaseIdentity(release) ??
+      `${release.title ?? ""}:${release.total_size ?? ""}`;
+    const existingRelease = uniqueReleases.get(identity);
+
+    if (
+      !existingRelease ||
+      (release.seeders ?? 0) > (existingRelease.seeders ?? 0)
+    ) {
+      uniqueReleases.set(identity, release);
+    }
+  }
+
+  return [...uniqueReleases.values()];
+}
+
+async function getStrictTitleFallbackReleases({
+  animeTitles,
+  expectedEpisode,
+  forceRefresh,
+  signal,
+}) {
+  const aliases = getSearchAliases(animeTitles);
+
+  if (aliases.length === 0) {
+    return [];
+  }
+
+  const providerResults = await Promise.allSettled(
+    aliases.map((title) =>
+      requestProviderReleases(
+        new URLSearchParams({
+          limit: "100",
+          q: title,
+        }),
+        signal,
+        forceRefresh,
+      ),
+    ),
+  );
+  const providerReleases = deduplicateReleases(
+    providerResults
+      .filter((result) => result.status === "fulfilled")
+      .flatMap((result) => result.value.releases),
+  );
+  const strictProviderReleases = filterEpisodeReleases(
+    providerReleases,
+    expectedEpisode,
+    {
+      fallbackSource: "AnimeTosho title search",
+      strictTitleMatch: true,
+    },
+  );
+
+  if (strictProviderReleases.length > 0) {
+    console.info(
+      `[RELEASE DEBUG] Strict title fallback found ${strictProviderReleases.length} AnimeTosho release(s).`,
+    );
+    return strictProviderReleases;
+  }
+
+  signal?.throwIfAborted();
+
+  if (
+    typeof window === "undefined" ||
+    !window.myAPI?.searchNyaaReleases
+  ) {
+    return [];
+  }
+
+  let nyaaReleases;
+
+  try {
+    nyaaReleases = await window.myAPI.searchNyaaReleases(aliases, {
+      forceRefresh,
+    });
+  } catch (error) {
+    console.warn("Nyaa RSS release fallback failed:", error);
+    return [];
+  }
+
+  signal?.throwIfAborted();
+
+  const strictNyaaReleases = filterEpisodeReleases(
+    deduplicateReleases(
+      Array.isArray(nyaaReleases) ? nyaaReleases.map(normalizeRelease) : [],
+    ),
+    expectedEpisode,
+    {
+      fallbackSource: "Nyaa RSS",
+      strictTitleMatch: true,
+    },
+  );
+
+  console.info(
+    `[RELEASE DEBUG] Strict Nyaa fallback found ${strictNyaaReleases.length} release(s).`,
+  );
+
+  return strictNyaaReleases;
+}
+
 export async function getEpisodeReleases({
   absoluteEpisodeNumber,
   animeTitles = [],
@@ -277,30 +423,11 @@ export async function getEpisodeReleases({
   anidbEpisodeId,
   episodeNumber,
   episodeTitles = [],
+  forceRefresh = false,
   quality = "all",
   seasonNumber,
   signal,
 }) {
-  if (!anidbAnimeId) {
-    throw new Error("Missing AniDB anime ID.");
-  }
-
-  if (!anidbEpisodeId) {
-    throw new Error("Missing AniDB episode ID.");
-  }
-
-  const params = new URLSearchParams({
-    aid: String(anidbAnimeId),
-    eid: String(anidbEpisodeId),
-    limit: "100",
-  });
-
-  if (quality !== "all") {
-    params.set("q", quality);
-  }
-
-  const { releases: data, url } = await requestProviderReleases(params, signal);
-
   const expectedEpisode = {
     absoluteEpisodeNumber,
     animeTitles,
@@ -308,77 +435,105 @@ export async function getEpisodeReleases({
     episodeTitles,
     seasonNumber,
   };
-  const filteredReleases = filterEpisodeReleases(data, expectedEpisode);
-  const titleConflicts = data
-    .map((release) => ({
-      match: classifyReleaseEpisodeTitle(release.title, expectedEpisode),
-      title: release.title || "Untitled release",
-    }))
-    .filter(({ match }) => match.status === "conflict");
-  const relatedSeriesTitles = data
-    .map((release) => ({
-      match: classifyReleaseSeriesTitle(release.title, expectedEpisode),
-      title: release.title || "Untitled release",
-    }))
-    .filter(({ match }) => match.status === "related");
+  const hasMappedLookup = Boolean(anidbAnimeId && anidbEpisodeId);
 
-  console.groupCollapsed(
-    `[RELEASE DEBUG] AniDB anime ${anidbAnimeId}, episode ${anidbEpisodeId}`,
-  );
-  console.log("AnimeTosho request:", url);
-  console.log("Releases returned by AnimeTosho:", data.length);
-  console.log("Releases remaining after local filters:", filteredReleases.length);
+  if (hasMappedLookup) {
+    const params = new URLSearchParams({
+      aid: String(anidbAnimeId),
+      eid: String(anidbEpisodeId),
+      limit: "100",
+    });
 
-  if (titleConflicts.length > 0) {
-    console.table(
-      titleConflicts.map(({ match, title }) => ({
-        reason: match.reason,
-        title,
-      })),
-    );
+    if (quality !== "all") {
+      params.set("q", quality);
+    }
+
+    try {
+      const { releases: data, url } = await requestProviderReleases(
+        params,
+        signal,
+        forceRefresh,
+      );
+      const filteredReleases = filterEpisodeReleases(data, expectedEpisode);
+      const titleConflicts = data
+        .map((release) => ({
+          match: classifyReleaseEpisodeTitle(release.title, expectedEpisode),
+          title: release.title || "Untitled release",
+        }))
+        .filter(({ match }) => match.status === "conflict");
+      const relatedSeriesTitles = data
+        .map((release) => ({
+          match: classifyReleaseSeriesTitle(release.title, expectedEpisode),
+          title: release.title || "Untitled release",
+        }))
+        .filter(({ match }) => match.status === "related");
+
+      console.groupCollapsed(
+        `[RELEASE DEBUG] AniDB anime ${anidbAnimeId}, episode ${anidbEpisodeId}`,
+      );
+      console.log("AnimeTosho request:", url);
+      console.log("Releases returned by AnimeTosho:", data.length);
+      console.log(
+        "Releases remaining after local filters:",
+        filteredReleases.length,
+      );
+
+      if (titleConflicts.length > 0) {
+        console.table(
+          titleConflicts.map(({ match, title }) => ({
+            reason: match.reason,
+            title,
+          })),
+        );
+      }
+
+      if (relatedSeriesTitles.length > 0) {
+        console.table(
+          relatedSeriesTitles.map(({ match, title }) => ({
+            note: match.reason,
+            title,
+          })),
+        );
+      }
+
+      if (filteredReleases.length > 0) {
+        console.log(
+          `[RELEASE DEBUG] ${filteredReleases.length} release(s) can be displayed.`,
+        );
+        console.groupEnd();
+        return filteredReleases;
+      }
+
+      console.warn(
+        data.length === 0
+          ? "[RELEASE DEBUG] AniDB lookup returned no releases; trying strict title fallback."
+          : "[RELEASE DEBUG] AniDB releases did not pass local filters; trying strict title fallback.",
+      );
+      console.groupEnd();
+    } catch (error) {
+      if (error.name === "AbortError") {
+        throw error;
+      }
+
+      console.warn(
+        "[RELEASE DEBUG] AniDB release lookup failed; trying strict title fallback:",
+        error,
+      );
+    }
   }
 
-  if (relatedSeriesTitles.length > 0) {
-    console.table(
-      relatedSeriesTitles.map(({ match, title }) => ({
-        note: match.reason,
-        title,
-      })),
-    );
-  }
-
-  if (data.length === 0) {
-    console.warn(
-      "[RELEASE DEBUG] Reason: AnimeTosho returned no releases for these AniDB IDs.",
-    );
-  } else if (filteredReleases.length === 0) {
-    console.warn(
-      "[RELEASE DEBUG] Reason: AnimeTosho returned releases, but the local filters removed all of them.",
-    );
-    console.table(
-      data.map((release) => ({
-        reasons: getRejectionReasons(
-          release.title || "",
-          classifyReleaseEpisodeTitle(release.title, expectedEpisode),
-          classifyReleaseSeriesTitle(release.title, expectedEpisode),
-        ).join(", "),
-        title: release.title || "Untitled release",
-      })),
-    );
-  } else {
-    console.log(
-      `[RELEASE DEBUG] ${filteredReleases.length} release(s) can be displayed.`,
-    );
-  }
-
-  console.groupEnd();
-
-  return filteredReleases;
+  return getStrictTitleFallbackReleases({
+    animeTitles,
+    expectedEpisode,
+    forceRefresh,
+    signal,
+  });
 }
 
 export async function getBatchReleases({
   anidbAnimeId,
   animeTitle,
+  forceRefresh = false,
   signal,
 }) {
   if (!anidbAnimeId && !animeTitle) {
@@ -406,7 +561,9 @@ export async function getBatchReleases({
   }
 
   const results = await Promise.allSettled(
-    queries.map((params) => requestProviderReleases(params, signal)),
+    queries.map((params) =>
+      requestProviderReleases(params, signal, forceRefresh),
+    ),
   );
   const successfulResults = results
     .filter((result) => result.status === "fulfilled")
